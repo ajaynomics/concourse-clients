@@ -31,6 +31,16 @@ BASE = {
     "cli/package-lock.json": '{"lockfileVersion":3,"packages":{"":' + DEV + ',"ts":{"version":"1.0.0"},"node_modules/typescript":{"resolved":"ts","link":true}}}',
 }
 
+# Ubuntu 26.04's timeout (uutils): -k kills only the command itself, in timeout's own process group, and leaves
+# what the command started. The sleep then held bin/ci's output open, so GitHub's CI never saw the step end.
+KILLS_CHILD_ONLY = """#!/usr/bin/env python3
+import os, subprocess, sys
+os.setpgid(0, 0)
+step = subprocess.Popen(sys.argv[4:])
+try: sys.exit(step.wait(float(sys.argv[3][:-1])))
+except subprocess.TimeoutExpired: step.kill(); sys.exit(137)
+"""
+
 
 def run(ov, suites, ms="900", step="1", guard=10):
     with tempfile.TemporaryDirectory() as td:
@@ -39,7 +49,7 @@ def run(ov, suites, ms="900", step="1", guard=10):
             p = r / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(txt)
             if txt.startswith("#!"): p.chmod(0o755)
         sp.run("git init -q && git add .", cwd=r, shell=True, check=True)
-        node = r / ".bin"; node.mkdir(); (node / "node").symlink_to(shutil.which("node"))
+        node = r / ".bin"; node.mkdir(exist_ok=True); (node / "node").symlink_to(shutil.which("node"))
         (node / "npm").write_text(NPM); (node / "npm").chmod(0o755)
         env = os.environ | {"CI_SUITES": suites, "CI_CHANGED_FROM": "HEAD", "CONCOURSE_V3_NODE": str(node / "node")}
         env.pop("CI_TEST_TIMEOUT_MS", None); env.pop("CI_STEP_TIMEOUT_S", None)
@@ -75,6 +85,10 @@ class CiTimeoutTest(unittest.TestCase):
                 with self.subTest(tag=tag):
                     self.assertIn(rc, codes, out); self.assertIn("timed out", out); self.assertIn(tag, out)
                     self.assertNotIn(": npm ci", out, "the step's second goes to the test, not to installing it")
+
+    def test_nothing_a_killed_step_started_outlives_it(self):
+        rc, out, _ = run({".bin/timeout": KILLS_CHILD_ONLY, "bin/gitleaks-check": "#!/bin/sh\nsleep 60\n"}, "lint", guard=8)
+        self.assertEqual(rc, 137, out); self.assertIn("timed out", out)
 
     def test_step_exceeds_test_timeout(self):
         rc, out, _ = run({"bin/gitleaks-check": "#!/bin/sh\nsleep 2\n"}, "lint", "200", "5", 10)

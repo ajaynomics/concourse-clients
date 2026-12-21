@@ -30,7 +30,9 @@ env -i HOME="$HOME_DIR" TMPDIR="$HOME_DIR/tmp" PATH="$(dirname -- "$NODE"):/usr/
     lim CI_TEST_TIMEOUT_MS "$3" 45000
     lim CI_STEP_TIMEOUT_S "$4" 600
     STEP_S=$4
-    bound() { rc=0; timeout -k 5s "${STEP_S}s" "$@" || rc=$?; case $rc in 124|137) printf "bin/ci: timed out after %ss: %s\n" "$STEP_S" "$*" >&2;; esac; return $rc; }
+    # timeout leads its own process group. Ubuntu 26.04 ships one whose -k kills only the command and leaves what
+    # it started, holding this output open, so a timed-out step has its whole group killed.
+    bound() { rc=0; timeout -k 5s "${STEP_S}s" "$@" & step=$!; wait "$step" || rc=$?; case $rc in 124|137) kill -KILL -- "-$step" 2>/dev/null || :; printf "bin/ci: timed out after %ss: %s\n" "$STEP_S" "$*" >&2;; esac; return $rc; }
     bound bin/gitleaks-check "$base"
     bound python3 -m unittest discover -s test -p "test_*.py" -v
     bound python3 -m unittest discover -s adapters/muse -p "test_*.py" -v
