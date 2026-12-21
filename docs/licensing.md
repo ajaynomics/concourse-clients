@@ -4,7 +4,7 @@ Concourse-authored client code uses the [MIT licence](../LICENSE).
 Third-party components retain their own licences. [NOTICE](../NOTICE) and the
 runtime's full notices form part of this distribution.
 
-## Qualified Pi runtime
+## Current Pi 1.4.0 runtime
 
 The seven unchanged Pi 1.4.0 archives are recorded in
 `pi/vendor/pi-140-input-preparation-5f7cade8/manifest.json`, with source commit

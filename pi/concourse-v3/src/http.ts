@@ -2,8 +2,18 @@ export type Fetch = typeof fetch;
 export type ErrorDetails = Record<string, string | number>;
 // Codes stay machine-stable; details carry IDs/status and the hint is plain recovery text.
 export class SafeError extends Error {
-  constructor(public readonly code: string, public readonly uncertain = false, public readonly status?: number, public readonly details: ErrorDetails = {}, public readonly hint?: string) {
+  public readonly code: string;
+  public readonly uncertain: boolean;
+  public readonly status?: number;
+  public readonly details: ErrorDetails;
+  public readonly hint?: string;
+  constructor(code: string, uncertain = false, status?: number, details: ErrorDetails = {}, hint?: string) {
     super(`${code}${Object.entries(details).map(([k, v]) => ` ${k}=${v}`).join("")}${uncertain ? "; outcome unknown: reconcile original IDs; do not resend" : ""}${hint ? `. ${hint}` : ""}`);
+    this.code = code;
+    this.uncertain = uncertain;
+    this.status = status;
+    this.details = details;
+    this.hint = hint;
   }
 }
 export function httpsUrl(value: string): URL {
@@ -44,12 +54,11 @@ function boundedFetch(origin: string, fetchImpl: Fetch, identityErrors = false, 
     const deadline = AbortSignal.timeout(15_000);
     const signal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
     let responseStatus: number | undefined;
-    let dispatcher: Dispatcher | undefined;
+    const dispatcher = write ? freshDispatcher() : undefined;
     try {
       const refreshResponse = refreshEndpoint !== undefined && url.href === refreshEndpoint && init.method === "POST";
       // Native fetch hides 3xx as transport errors in error mode. Expose their
       // status without following them, so a refusal cannot authorize a retry.
-      dispatcher = write ? freshDispatcher() : undefined;
       const response = await fetchImpl(url, { ...init, ...(dispatcher ? { dispatcher } : {}), signal, redirect: refreshResponse ? "manual" : "error" });
       responseStatus = response.status;
       if (response.redirected || (response.url && new URL(response.url).origin !== expected) || (response.status >= 300 && response.status < 400)) {
@@ -90,12 +99,14 @@ function boundedFetch(origin: string, fetchImpl: Fetch, identityErrors = false, 
 // reads, so the client could say only "unknown". Node's fetch exposes no Agent of its own;
 // its default dispatcher is one, so a new instance of that class is a plain, unshared Agent.
 // With a custom global dispatcher (a proxy, say) the write keeps today's shared connections.
+// Node 26 wraps globalDispatcher.1 in Dispatcher1Wrapper while globalDispatcher.2 holds the Agent.
 type Dispatcher = { close(): Promise<void> };
 function freshDispatcher(): Dispatcher | undefined {
-  const shared = (globalThis as Record<symbol, unknown>)[Symbol.for("undici.globalDispatcher.1")];
+  const globals = globalThis as Record<symbol, unknown>;
+  const shared = globals[Symbol.for("undici.globalDispatcher.2")] ?? globals[Symbol.for("undici.globalDispatcher.1")];
   const Agent = (shared as { constructor?: unknown } | undefined)?.constructor;
   if (typeof Agent !== "function" || Agent.name !== "Agent") return undefined;
-  try { return new (Agent as new () => Dispatcher)(); } catch { return undefined; }
+  return new (Agent as new () => Dispatcher)();
 }
 // The network error's code only (for example UND_ERR_SOCKET, ECONNRESET or TIMEOUT), never
 // its message, so an unknown write can be diagnosed later.

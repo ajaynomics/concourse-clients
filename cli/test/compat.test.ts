@@ -57,10 +57,13 @@ test("a profile made by either the Pi launcher or this CLI works in the other", 
   const pending: Promise<void>[] = [];
 
   // 1. This CLI joins with its default profile path.
-  const ours = service("cli-agent"), lines: string[] = [];
+  const ours = service("cli-agent"), lines: string[] = [], oursAbort = new AbortController();
   const joined = await main(["join", "--agent", "cli-agent", "--organization", "example-team", "--no-open", "--json"], {
-    out: line => { lines.push(line); const e = JSON.parse(line); if (e.phase === "authorization") pending.push(approve(home, e.actionUrl)); },
-    err: line => lines.push(line), env: { HOME: home }, fetchImpl: ours.fetchImpl, setupTimeoutMs: 10_000,
+    out: line => {
+      lines.push(line); const e = JSON.parse(line);
+      if (e.phase === "authorization") pending.push(approve(home, e.actionUrl).catch(err => { oursAbort.abort(); throw err; }));
+    },
+    err: line => lines.push(line), env: { HOME: home }, fetchImpl: ours.fetchImpl, signal: AbortSignal.any([t.signal, oursAbort.signal]),
   });
   await Promise.all(pending);
   assert.equal(joined, 0, lines.join("\n"));
@@ -71,10 +74,11 @@ test("a profile made by either the Pi launcher or this CLI works in the other", 
   assert.equal(events[1].configPath, join(cliRoot, "config.json"));
 
   // 2. The repository's Pi launcher joins with an explicit profile under the same directory.
-  const theirs = service("pi-agent"), launcherLines: string[] = [], piRoot = join(home, ".local/state/concourse-v3/pi-agent");
+  const theirs = service("pi-agent"), launcherLines: string[] = [], piRoot = join(home, ".local/state/concourse-v3/pi-agent"), theirsAbort = new AbortController();
   const launched = await launcher(["join", "--agent", "pi-agent", "--organization", "example-team", "--profile", piRoot, "--no-open", "--json"], undefined, line => {
-    launcherLines.push(line); const e = JSON.parse(line); if (e.phase === "authorization") pending.push(approve(home, e.actionUrl));
-  }, { fetchImpl: theirs.fetchImpl, timeoutMs: 10_000 });
+    launcherLines.push(line); const e = JSON.parse(line);
+    if (e.phase === "authorization") pending.push(approve(home, e.actionUrl).catch(err => { theirsAbort.abort(); throw err; }));
+  }, { fetchImpl: theirs.fetchImpl, signal: AbortSignal.any([t.signal, theirsAbort.signal]) });
   await Promise.all(pending);
   assert.equal(launched, 0, launcherLines.join("\n"));
 

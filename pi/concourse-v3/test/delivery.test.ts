@@ -48,11 +48,38 @@ test("provably uninjected same-session queue survives restart with original IDs"
   assert.equal(f.injected.length, 1); assert.deepEqual(details(f.injected[0]).messageIds, b.messageIds);
 });
 
-test("new consumer/session cannot inject old-session queued mail", () => {
+test("the old session cannot inject after replacement; the next owner adopts its queued mail, delivers it once, and counts it", () => {
   const f = deliveryFixture(); f.delivery.enqueue(task()); f.state.sessionId = "replacement";
-  assert.throws(() => f.delivery.flush(), /SESSION_REPLACED/);
-  const m = new Mailbox(f.journal, f.boundary, "replacement"); m.recover(); m.flush(); assert.equal(f.injected.length, 0);
-  m.enqueue({ ...task("TASK_STATE_WORKING", ["m2"]), id: "00000000-0000-4000-8000-000000000002" }); m.flush(); assert.equal(f.injected.length, 1);
+  assert.throws(() => f.delivery.flush(), /SESSION_REPLACED/); assert.equal(f.injected.length, 0);
+  const m = new Mailbox(f.journal, f.boundary, "replacement"); assert.equal(m.recover(), 1); m.flush();
+  assert.equal(f.injected.length, 1); assert.deepEqual(details(f.injected[0]).messageIds, ["m1"]);
+  const b = Object.values(f.journal.value.batches)[0]; assert.deepEqual([b.sessionId, b.phase, b.messages], ["replacement", "handed-off", undefined]);
+  assert.equal(m.recover(), 0); m.flush(); assert.equal(f.injected.length, 1);
+  m.enqueue({ ...task("TASK_STATE_WORKING", ["m2"]), id: "00000000-0000-4000-8000-000000000002" }); m.flush(); assert.equal(f.injected.length, 2);
+});
+
+test("adoption never replays an old session's possible hand-off, and never takes another session's handed-off or canceled batch", () => {
+  const f = deliveryFixture();
+  for (const [n, phase] of [["1", "uncertain"], ["2", "handed-off"], ["3", "settled"], ["4", "canceled"]] as const) {
+    const b = f.delivery.enqueue({ ...task("TASK_STATE_WORKING", [`m${n}`]), id: `00000000-0000-4000-8000-00000000000${n}` })!; (f.journal.value.batches[b.id] as { phase: string }).phase = phase; // settled/canceled: older ledgers' phase strings
+  }
+  const m = new Mailbox(f.journal, f.boundary, "replacement"); f.state.sessionId = "replacement";
+  assert.equal(m.recover(), 0); m.flush(); assert.equal(f.injected.length, 0);
+  assert.deepEqual(Object.values(f.journal.value.batches).map(b => [b.sessionId, b.phase]), [["session1", "uncertain"], ["session1", "handed-off"], ["session1", "settled"], ["session1", "canceled"]]);
+});
+
+test("queued mail carries the time it was queued; recovery stamps older queued mail, and waiting() names only this session's queue past a cutoff", () => {
+  const f = deliveryFixture(); let now = 1_000;
+  const m = new Mailbox(f.journal, f.boundary, "session1", () => {}, () => now);
+  const a = m.enqueue(task())!; assert.equal(f.journal.value.batches[a.id].queuedAt, 1_000);
+  now = 2_000; const b = m.enqueue({ ...task(), id: "00000000-0000-4000-8000-000000000002" })!;
+  const legacy = { ...f.journal.value.batches[b.id], id: "legacy", taskId: "00000000-0000-4000-8000-000000000003", messageIds: ["m9"] }; delete legacy.queuedAt;
+  f.journal.value.batches.legacy = legacy; f.journal.value.batches.other = { ...legacy, id: "other", sessionId: "elsewhere", phase: "uncertain" };
+  now = 3_000; assert.equal(m.recover(), 0); assert.equal(f.journal.value.batches.legacy.queuedAt, 3_000);
+  assert.equal(f.journal.value.batches.other.queuedAt, undefined);
+  assert.deepEqual(m.waiting(999), []); assert.deepEqual(m.waiting(1_000), [a.id]); assert.deepEqual(m.waiting(3_000).sort(), [a.id, b.id, "legacy"].sort());
+  f.journal.value.batches.late = { ...legacy, id: "late", sessionId: "elsewhere", queuedAt: 1 }; // another session's, written after recovery
+  m.flush(); assert.deepEqual(m.waiting(3_000), []);
 });
 
 test("write failure before hand-off cannot inject, and uncertain injection never retries automatically", () => {

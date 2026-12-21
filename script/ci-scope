@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Print the bin/ci suites a pull request's changed paths need, as "suites=a,b".
+
+The Python boundary checks and the final clean-tree check always run. Fails
+closed: a path no rule names, or no paths, means "full".
+Pushes to main and release candidates never use this.
+"""
+import re
+import sys
+
+RULES = [
+    (r"(docs|test|adapters)/|[A-Z][A-Z0-9-]*\.md$", []),
+    (r"cli/", ["cli"]),
+    (r"pi/(concourse-v3|vendor)/", ["pi", "cli"]),
+]
+
+
+def suites(paths):
+    paths = [p.strip() for p in paths if p.strip()]
+    if not paths:
+        return "full"
+    chosen = set()
+    for path in paths:
+        rule = next((s for pattern, s in RULES if re.match(pattern, path)), None)
+        if rule is None:
+            return "full"
+        chosen.update(rule)
+    return ",".join(sorted(chosen)) or "lint"
+
+
+if __name__ == "__main__":
+    print(f"suites={suites(sys.stdin)}")

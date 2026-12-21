@@ -87,14 +87,27 @@ test("every capability field is required and exact; legacy and mixed advertiseme
     assert.equal(await discover({ issuer: config.issuer, token_endpoint: config.tokenEndpoint, [old]: capability() }), undefined);
   }
   for (const value of [null, [], {}, true, "header"]) assert.equal(await discover({ ...metadata(), concourse_refresh_idempotency: value }), undefined);
-  for (const resources of [[config.origin], [config.origin, `${config.origin}/mcp`, "https://extra.invalid"], [`${config.origin}/`, `${config.origin}/mcp`]]) assert.equal(await discover({ ...metadata(), concourse_refresh_idempotency: { ...capability(), resources } }), undefined);
+  for (const resources of [[config.origin], [config.origin, `${config.origin}/mcp`, config.origin], [`${config.origin}/`, `${config.origin}/mcp`], [config.origin, "https://extra.invalid"], "https://concourse.krishnan.ca"]) assert.equal(await discover({ ...metadata(), concourse_refresh_idempotency: { ...capability(), resources } }), undefined);
+  // The issuer lists every host it serves; another host's resources take nothing from this client's two.
+  assert.deepEqual(await discover({ ...metadata(), concourse_refresh_idempotency: { ...capability(), resources: ["https://extra.invalid", config.origin, "https://extra.invalid/mcp", `${config.origin}/mcp`] } }), cap);
 });
 
-test("ordinary initial discovery failures downgrade, but ownership errors never do", async () => {
-  for (const response of [new Response("invalid json"), new Response("refused", { status: 503 }), new Response(null, { status: 302, headers: { location: "https://other.invalid" } })]) {
+test("only 200-without-capability and 404/410 discovery downgrade; transient HTTP, redirect, transport loss, and ownership errors never do", async () => {
+  await assert.rejects(supportsRecovery(config, (async () => new Response("<html>edge</html>")) as Fetch, () => {}), (e: unknown) => e instanceof SafeError && !e.uncertain);
+  for (const response of [new Response("not found", { status: 404 }), new Response("gone", { status: 410 })]) {
     assert.equal(await supportsRecovery(config, (async () => response) as Fetch, () => {}), undefined);
   }
-  assert.equal(await supportsRecovery(config, (async () => { throw new Error("synthetic transport loss"); }) as Fetch, () => {}), undefined);
+  for (const status of [408, 429, 500, 502, 503, 504]) {
+    await assert.rejects(
+      supportsRecovery(config, (async () => new Response("refused", { status })) as Fetch, () => {}),
+      (e: unknown) => e instanceof SafeError && e.code === `HTTP_REFUSED_${status}` && e.status === status && !e.uncertain,
+    );
+  }
+  await assert.rejects(
+    supportsRecovery(config, (async () => new Response(null, { status: 302, headers: { location: "https://other.invalid" } })) as Fetch, () => {}),
+    (e: unknown) => e instanceof SafeError && e.code === "REDIRECT_REFUSED",
+  );
+  await assert.rejects(supportsRecovery(config, (async () => { throw new Error("synthetic transport loss"); }) as Fetch, () => {}), (e: unknown) => e instanceof SafeError && e.code === "TRANSPORT_FAILED" && e.status === undefined);
   await assert.rejects(supportsRecovery(config, (async () => { throw new SafeError("SESSION_REPLACED"); }) as Fetch, () => {}), /SESSION_REPLACED/);
   let alive = true;
   const guard = () => { if (!alive) throw new SafeError("SESSION_REPLACED"); };

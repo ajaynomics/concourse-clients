@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Scan a change's own commits for secrets with a pinned gitleaks binary (offline).
+
+Uses gitleaks's default rules plus .gitleaks.toml. A finding fails the step,
+named by its rule, file, line and commit, never by what matched: the log is
+not a place for a secret, even one that turns out to be real. Never downloads
+from the network; verifies the resolved binary's SHA-256 against the pinned
+8.30.1 release binary and fails loudly if missing, unpinned, or failing.
+
+  bin/gitleaks-check <base>              commits after <base>, up to HEAD
+  bin/gitleaks-check <base> <gitleaks>   with that pinned gitleaks binary
+"""
+import hashlib
+import json
+import os
+import pathlib
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+
+VERSION = "8.30.1"
+# SHA-256 of the unpacked official gitleaks v8.30.1 release binary (never a moving binary).
+BINARY_SHA256 = {
+    "x86_64": "88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509",
+}
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def abort(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_pinned(path):
+    machine = platform.machine()
+    expected = BINARY_SHA256.get(machine)
+    if not expected:
+        abort(f"gitleaks-check: no pinned gitleaks {VERSION} checksum for {machine}")
+    actual = sha256_file(path)
+    if actual != expected:
+        abort(
+            f"gitleaks-check: checksum mismatch for {path} "
+            f"(expected pinned gitleaks {VERSION} {machine} {expected}, got {actual})"
+        )
+
+
+def resolve_gitleaks(explicit):
+    chosen = explicit or os.environ.get("GITLEAKS_BIN") or ""
+    if chosen:
+        path = pathlib.Path(chosen)
+        if not (path.is_file() and os.access(path, os.X_OK)):
+            abort(f"gitleaks-check: gitleaks binary not executable: {chosen}")
+        verify_pinned(path)
+        return str(path)
+
+    found = shutil.which("gitleaks")
+    if found:
+        verify_pinned(pathlib.Path(found))
+        return found
+
+    abort(
+        f"gitleaks-check: pinned gitleaks {VERSION} not found in PATH or GITLEAKS_BIN "
+        "(CI does not download binaries from the network; install pinned gitleaks in the CI image or set GITLEAKS_BIN)"
+    )
+
+
+def main(argv):
+    if len(argv) < 1 or len(argv) > 2:
+        abort("Usage: gitleaks-check <base> [gitleaks]")
+    base = argv[0]
+    rev = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{base}^{{commit}}"],
+        capture_output=True, text=True, check=False,
+    )
+    if rev.returncode != 0:
+        abort(f"gitleaks-check: unknown base commit: {base}")
+    gitleaks = resolve_gitleaks(argv[1] if len(argv) == 2 else None)
+
+    with tempfile.TemporaryDirectory(prefix="gitleaks-check-") as work:
+        report = pathlib.Path(work) / "report.json"
+        res = subprocess.run(
+            [
+                gitleaks, "git", "--no-banner", "--redact=100", "--log-level=error",
+                "--exit-code=0", "--config", str(ROOT / ".gitleaks.toml"),
+                f"--log-opts={base}..HEAD", "--report-format", "json",
+                "--report-path", str(report), ".",
+            ],
+            check=False,
+        )
+        if res.returncode != 0 or not report.is_file():
+            abort(f"gitleaks-check: gitleaks did not run (exit {res.returncode})")
+
+        findings = json.loads(report.read_text(encoding="utf-8"))
+        if not findings:
+            print(f"gitleaks-check: no secrets in the commits after {base[:8]}")
+            return
+
+        for found in findings:
+            commit = str(found.get("Commit", ""))[:8]
+            print(f"{found['RuleID']} {found['File']}:{found['StartLine']} (commit {commit})")
+        abort(
+            f"gitleaks-check: {len(findings)} possible secret(s). Remove each, or if it is a made-up test value, "
+            "mark its line with gitleaks:allow (or, for a fixed value used in many places, add it to .gitleaks.toml)."
+        )
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

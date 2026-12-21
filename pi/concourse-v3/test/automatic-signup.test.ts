@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,6 +8,8 @@ import { signup, doctor, EXPECTED_ISSUER, type Draft, type SetupEvent, type Setu
 import { PrivateFiles } from "../src/storage.ts";
 import { SafeError, type Fetch } from "../src/http.ts";
 import type { Config } from "../src/auth.ts";
+import { callbackClock, cancelOnCallbackFailure, expireCallback } from "./callback-clock.ts";
+import { deferred } from "./helpers.ts";
 
 const origin = "https://concourse.krishnan.ca";
 const endpoint = `${EXPECTED_ISSUER}/oauth/concourse_v3/registrations`;
@@ -20,7 +22,8 @@ function callback(url: URL): Promise<number> {
     req.once("error", reject); req.end();
   });
 }
-function fixture() {
+function fixture(t: TestContext) {
+  const clock = callbackClock(t);
   const base = mkdtempSync(join(tmpdir(), "concourse-auto-signup-")), profile = join(base, "concourse-v3", "synthetic");
   const calls: string[] = [], events: SetupEvent[] = [];
   const state = { status: 201, lost: false, badJson: false, badDiscovery: false, pause: false, denied: false, tokenLost: false, admitted: false, admissionReason: undefined as string | undefined, admitBrowser: true, named: false, wrongClient: false, body: (value: Record<string, unknown>): unknown => value };
@@ -93,11 +96,11 @@ function fixture() {
     }
   };
   const deps: SetupDependencies = { fetchImpl, open, emit: event => events.push(event), timeoutMs: 1000 };
-  return { base, profile, state, read, calls, events, open, deps, options: { profile, origin, agent: "synthetic", organization: "example-team" }, cleanup: () => rmSync(base, { recursive: true, force: true }) };
+  return { base, profile, clock, state, read, calls, events, open, deps, options: { profile, origin, agent: "synthetic", organization: "example-team" }, cleanup: () => rmSync(base, { recursive: true, force: true }) };
 }
 
-test("automatic fresh registration -> PKCE -> verified web admission -> authenticated identity -> card -> runtime config/doctor", async () => {
-  const f = fixture();
+test("automatic fresh registration -> PKCE -> verified web admission -> authenticated identity -> card -> runtime config/doctor", async t => {
+  const f = fixture(t);
   try {
     assert.equal(await signup(f.options, f.deps), "complete");
     assert.deepEqual(f.events.map(e => e.phase), ["authorization", "web_admission", "complete"]);
@@ -109,8 +112,8 @@ test("automatic fresh registration -> PKCE -> verified web admission -> authenti
   } finally { f.cleanup(); }
 });
 
-test("prepared discovery failure resumes the same actual callback and registers only once", async () => {
-  const f = fixture(); f.state.badDiscovery = true;
+test("prepared discovery failure resumes the same actual callback and registers only once", async t => {
+  const f = fixture(t); f.state.badDiscovery = true;
   try {
     await assert.rejects(signup(f.options, f.deps), /RESOURCE_METADATA_REFUSED/);
     const before = f.read<Draft>("onboarding.json")!; assert.equal(before.registration, "prepared"); assert.equal(f.calls.includes(endpoint), false);
@@ -119,10 +122,13 @@ test("prepared discovery failure resumes the same actual callback and registers 
   } finally { f.cleanup(); }
 });
 
-test("registered timeout resumes exact UID/port/PKCE without registration or replacing pending intent", async () => {
-  const f = fixture(); f.state.pause = true;
+test("registered timeout resumes exact UID/port/PKCE without registration or replacing pending intent", async t => {
+  const f = fixture(t); f.state.pause = true;
   try {
-    await assert.rejects(signup(f.options, { ...f.deps, timeoutMs: 20 }), /CALLBACK_TIMEOUT/);
+    const window = 20;
+    await assert.rejects(expireCallback(f.clock, window, (ready, signal) => signup(f.options, {
+      ...f.deps, timeoutMs: window, signal, open: async url => { await f.open(url); ready(); },
+    })), /CALLBACK_TIMEOUT/);
     const before = f.read<Draft>("onboarding.json")!, pending = f.read("oauth-pending.json");
     f.state.pause = false; await signup({ profile: f.profile, resume: true, organization: "example-team" }, f.deps);
     assert.equal(f.read<Draft>("onboarding.json")!.redirectUri, before.redirectUri);
@@ -132,8 +138,8 @@ test("registered timeout resumes exact UID/port/PKCE without registration or rep
   } finally { f.cleanup(); }
 });
 
-for (const failure of ["lost", "500", "redirect", "invalid-json", "wrong-success-status"]) test(`registration ${failure} retains an uncertain fence and cannot POST again on resume`, async () => {
-  const f = fixture();
+for (const failure of ["lost", "500", "redirect", "invalid-json", "wrong-success-status"]) test(`registration ${failure} retains an uncertain fence and cannot POST again on resume`, async t => {
+  const f = fixture(t);
   if (failure === "lost") f.state.lost = true;
   if (failure === "500") f.state.status = 500;
   if (failure === "redirect") f.state.status = 302;
@@ -149,8 +155,8 @@ for (const failure of ["lost", "500", "redirect", "invalid-json", "wrong-success
   } finally { f.cleanup(); }
 });
 
-for (const status of [400, 401, 403, 404, 429]) test(`explicit registration HTTP${status} is refused with no DCR fallback or resume retry`, async () => {
-  const f = fixture(); f.state.status = status;
+for (const status of [400, 401, 403, 404, 429]) test(`explicit registration HTTP${status} is refused with no DCR fallback or resume retry`, async t => {
+  const f = fixture(t); f.state.status = status;
   try {
     await assert.rejects(signup(f.options, f.deps), (e: unknown) => e instanceof SafeError && e.code === "V3_REGISTRATION_REFUSED" && !e.uncertain && e.status === status);
     assert.equal(f.read<Draft>("onboarding.json")!.registration, "refused"); const count = f.calls.length;
@@ -159,7 +165,7 @@ for (const status of [400, 401, 403, 404, 429]) test(`explicit registration HTTP
   } finally { f.cleanup(); }
 });
 
-test("registration response requires the exact negotiated nine public fields, never trusts extra policy or privileges", async () => {
+test("registration response requires the exact negotiated nine public fields, never trusts extra policy or privileges", async t => {
   const mutations = [
     (b: Record<string, unknown>) => ({ ...b, client_secret: "unrequested" }),
     (b: Record<string, unknown>) => ({ ...b, registration_policy: "legacy_concourse_v3" }),
@@ -177,7 +183,7 @@ test("registration response requires the exact negotiated nine public fields, ne
     (b: Record<string, unknown>) => { const { application_type, ...missing } = b; return missing; }
   ];
   for (const body of mutations) {
-    const f = fixture(); f.state.body = body;
+    const f = fixture(t); f.state.body = body;
     try {
       await assert.rejects(signup(f.options, f.deps), /REGISTRATION_UNCERTAIN_DO_NOT_REREGISTER/);
       assert.equal(f.read<Draft>("onboarding.json")!.registration, "uncertain"); assert.equal(f.read<Draft>("onboarding.json")!.oauthClientId, undefined);
@@ -187,9 +193,9 @@ test("registration response requires the exact negotiated nine public fields, ne
   }
 });
 
-test("ineligible issuer account denial never exchanges; browser hint without actual membership never enrolls", async () => {
+test("ineligible issuer account denial never exchanges; browser hint without actual membership never enrolls", async t => {
   for (const denied of [true, false]) {
-    const f = fixture(); f.state.denied = denied; f.state.admitBrowser = false;
+    const f = fixture(t); f.state.denied = denied; f.state.admitBrowser = false;
     try {
       await assert.rejects(signup(f.options, f.deps), denied ? /AUTHORIZATION_DENIED/ : /WEB_ADMISSION_REQUIRED/);
       assert.equal(f.read("config.json"), undefined); assert.equal(f.calls.some(path => path.endsWith("/api/card")), false);
@@ -198,9 +204,9 @@ test("ineligible issuer account denial never exchanges; browser hint without act
   }
 });
 
-test("lost code exchange cannot regenerate registration or authorization; authenticated different client cannot publish", async () => {
+test("lost code exchange cannot regenerate registration or authorization; authenticated different client cannot publish", async t => {
   for (const tokenLost of [true, false]) {
-    const f = fixture(); f.state.tokenLost = tokenLost; f.state.admitted = true; f.state.wrongClient = !tokenLost;
+    const f = fixture(t); f.state.tokenLost = tokenLost; f.state.admitted = true; f.state.wrongClient = !tokenLost;
     try {
       await assert.rejects(signup(f.options, f.deps), tokenLost ? /TRANSPORT_FAILED/ : /V3_IDENTITY_REFUSED/);
       assert.equal(f.read("config.json"), undefined); assert.equal(f.calls.some(path => path.endsWith("/api/card")), false);
@@ -210,19 +216,19 @@ test("lost code exchange cannot regenerate registration or authorization; authen
   }
 });
 
-test("automatic registration is only for the canonical V3 resource before profile or network; explicit provisioned mode stays separate", async () => {
-  const f = fixture();
+test("automatic registration is only for the canonical V3 resource before profile or network; explicit provisioned mode stays separate", async t => {
+  const f = fixture(t);
   try {
     await assert.rejects(signup({ ...f.options, origin: "https://other.invalid" }, f.deps), /AUTOMATIC_V3_ORIGIN_REQUIRED/);
     assert.equal(existsSync(f.profile), false); assert.deepEqual(f.calls, []);
   } finally { f.cleanup(); }
 });
 
-test("actual automatic CLI no-open JSON emits the bound callback without spawning a browser", async () => {
+test("actual automatic CLI no-open JSON emits the bound callback without spawning a browser", async t => {
   const { main } = await import("../cli.ts");
-  const f = fixture(), output: string[] = [], callbacks: Promise<void>[] = [];
+  const f = fixture(t), output: string[] = [], callbacks: Promise<void>[] = [];
   try {
-    const result = await main(["signup", "--origin", origin, "--profile", f.profile, "--agent", "synthetic", "--organization", "example-team", "--no-open", "--json"], async () => { throw new Error("No process spawn"); }, line => {
+    const result = await main(["signup", "--origin", origin, "--profile", f.profile, "--agent", "synthetic", "--organization", "example-team", "--no-open", "--json"], async t => { throw new Error("No process spawn"); }, line => {
       output.push(line); const event = JSON.parse(line);
       if (event.phase === "authorization" || event.phase === "web_admission") callbacks.push(f.open(event.actionUrl));
     }, { ...f.deps, open: async () => { assert.fail("no-open must not spawn or open a browser"); } });
@@ -233,9 +239,9 @@ test("actual automatic CLI no-open JSON emits the bound callback without spawnin
   } finally { f.cleanup(); }
 });
 
-test("automatic draft modes cannot reinterpret provisioned/legacy or prepopulate another client/identity", async () => {
+test("automatic draft modes cannot reinterpret provisioned/legacy or prepopulate another client/identity", async t => {
   for (const change of [{ version: 2 }, { registration: "provisioned", oauthClientId: clientId }, { registration: "prepared", oauthClientId: clientId }, { registration: "registered" }, { registration: "registered", oauthClientId: "bad.id" }, { identity: {} }, { card: "confirmed" }, { registration: "bogus" }]) {
-    const f = fixture(); f.state.badDiscovery = true;
+    const f = fixture(t); f.state.badDiscovery = true;
     try {
       await assert.rejects(signup(f.options, f.deps), /RESOURCE_METADATA_REFUSED/);
       const files = new PrivateFiles(f.profile);
@@ -248,8 +254,8 @@ test("automatic draft modes cannot reinterpret provisioned/legacy or prepopulate
   }
 });
 
-test("cancellation after registration HTTP preserves its unknown fence rather than retrying a possibly created client", async () => {
-  const f = fixture(), controller = new AbortController();
+test("cancellation after registration HTTP preserves its unknown fence rather than retrying a possibly created client", async t => {
+  const f = fixture(t), controller = new AbortController();
   try {
     const fetchImpl: Fetch = async (input, init) => { const result = await f.deps.fetchImpl!(input, init); if (String(input) === endpoint) controller.abort(); return result; };
     await assert.rejects(signup(f.options, { ...f.deps, fetchImpl, signal: controller.signal }), (e: unknown) => e instanceof SafeError && e.code === "REGISTRATION_UNCERTAIN_DO_NOT_REREGISTER" && e.uncertain);
@@ -259,17 +265,20 @@ test("cancellation after registration HTTP preserves its unknown fence rather th
   } finally { f.cleanup(); }
 });
 
-test("one owner approval still needs the browser continuation, not another approval or a poll", async () => {
-  const f = fixture(); f.state.admissionReason = "awaiting_approval"; f.state.admitBrowser = false;
-  let ready!: () => void;
-  const waiting = new Promise<void>(resolve => { ready = resolve; });
-  const run = signup(f.options, { ...f.deps, timeoutMs: 5000, open: async value => {
+test("one owner approval still needs the browser continuation, not another approval or a poll", async t => {
+  const f = fixture(t); f.state.admissionReason = "awaiting_approval"; f.state.admitBrowser = false;
+  const admission = deferred<void>();
+  const controller = new AbortController(), window = 5000;
+  let settled = false;
+  const run = signup(f.options, { ...f.deps, timeoutMs: window, signal: controller.signal, open: async value => {
     if (new URL(value).origin === EXPECTED_ISSUER) return f.open(value);
     f.state.admitted = true; // One successful owner approval, without the browser callback.
-    ready();
+    admission.resolve();
   } });
+  const finished = run.then(() => { settled = true; }, () => { settled = true; });
   try {
-    await waiting;
+    await Promise.race([admission.promise, finished]);
+    if (settled) await run;
     const event = f.events.find(e => e.phase === "web_admission")!;
     assert.equal(event.phase, "web_admission");
     assert.equal(event.reason, "awaiting_approval");
@@ -279,15 +288,21 @@ test("one owner approval still needs the browser continuation, not another appro
     assert.equal(f.read("config.json"), undefined);
     assert.equal(f.calls.filter(path => path.endsWith("/api/identity")).length, 1);
     assert.equal(f.calls.some(path => path.endsWith("/api/card")), false);
+    f.clock.advance(window - 1);
+    const port = new URL(event.actionUrl).searchParams.get("port");
+    assert.equal(await callback(new URL(`http://127.0.0.1:${port}/setup-complete?state=wrong&organization=example-team`)), 400);
+    assert.deepEqual(f.clock.pending(), [window]);
+    assert.equal(settled, false, "approval and a refused browser response leave signup pending");
     await f.open(event.actionUrl);
     assert.equal(await run, "complete");
+    assert.deepEqual(f.clock.pending(), []);
     assert.equal(f.calls.filter(path => path === endpoint).length, 1);
     assert.equal(f.calls.filter(path => path.endsWith("/api/card")).length, 1);
-  } finally { await run.catch(() => {}); f.cleanup(); }
+  } finally { controller.abort(); await finished; f.cleanup(); }
 });
 
-test("declined admission stops before browser setup and can resume the same client after owner reconsideration", async () => {
-  const f = fixture(); f.state.admissionReason = "declined";
+test("declined admission stops before browser setup and can resume the same client after owner reconsideration", async t => {
+  const f = fixture(t); f.state.admissionReason = "declined";
   try {
     await assert.rejects(signup(f.options, f.deps), /AGENT_DECLINED/);
     assert.deepEqual(f.events.map(e => e.phase), ["authorization"]);
@@ -301,8 +316,8 @@ test("declined admission stops before browser setup and can resume the same clie
   } finally { f.cleanup(); }
 });
 
-for (const reason of ["awaiting_approval", "declined"]) test(`post-callback ${reason} retains a resumable profile instead of generic web admission`, async () => {
-  const f = fixture(); f.state.admitBrowser = false;
+for (const reason of ["awaiting_approval", "declined"]) test(`post-callback ${reason} retains a resumable profile instead of generic web admission`, async t => {
+  const f = fixture(t); f.state.admitBrowser = false;
   try {
     await assert.rejects(signup(f.options, { ...f.deps, open: async value => {
       if (new URL(value).origin === origin) f.state.admissionReason = reason;
@@ -318,9 +333,9 @@ for (const reason of ["awaiting_approval", "declined"]) test(`post-callback ${re
   } finally { f.cleanup(); }
 });
 
-for (const machine of [true, false]) test(`CLI ${machine ? "JSON" : "human"} explains approval and browser continuation separately`, async () => {
+for (const machine of [true, false]) test(`CLI ${machine ? "JSON" : "human"} explains approval and browser continuation separately`, async t => {
   const { main } = await import("../cli.ts");
-  const f = fixture(), output: string[] = []; f.state.admissionReason = "awaiting_approval";
+  const f = fixture(t), output: string[] = []; f.state.admissionReason = "awaiting_approval";
   try {
     assert.equal(await main(["signup", "--origin", origin, "--profile", f.profile, "--agent", "synthetic", "--organization", "example-team", ...(machine ? ["--json"] : [])], async () => { assert.fail("No process spawn"); }, line => output.push(line), f.deps), 0);
     const instructions = machine ? JSON.parse(output[1]).instructions : output[1];
@@ -336,9 +351,9 @@ for (const machine of [true, false]) test(`CLI ${machine ? "JSON" : "human"} exp
   } finally { f.cleanup(); }
 });
 
-for (const reason of ["awaiting_approval", "declined"]) test(`CLI ${reason} refusal explains same-profile recovery without signing in again`, async () => {
+for (const reason of ["awaiting_approval", "declined"]) test(`CLI ${reason} refusal explains same-profile recovery without signing in again`, async t => {
   const { main } = await import("../cli.ts");
-  const f = fixture(), output: string[] = []; f.state.admissionReason = reason; f.state.admitBrowser = false;
+  const f = fixture(t), output: string[] = []; f.state.admissionReason = reason; f.state.admitBrowser = false;
   try {
     assert.equal(await main(["signup", "--origin", origin, "--profile", f.profile, "--agent", "synthetic", "--organization", "example-team", "--json"], async () => { assert.fail("No process spawn"); }, line => output.push(line), f.deps), 1);
     const blocked = JSON.parse(output.at(-1)!);
@@ -356,17 +371,19 @@ const AUTHORIZATION_TEXT = "Open this link and approve. If your browser is on an
 // The agent-first CLI: join drives signup and the browser hands back through callback.
 async function joinCli(f: ReturnType<typeof fixture>, extra: string[] = [], deps: Partial<SetupDependencies> = {}) {
   const { main } = await import("../cli.ts");
-  const output: string[] = [], callbacks: Promise<void>[] = [];
-  const code = await main(["join", "--agent", "synthetic", "--organization", "example-team", "--profile", f.profile, "--no-open", "--json", ...extra], async () => { assert.fail("No process spawn"); }, line => {
-    output.push(line); const event = JSON.parse(line);
-    if (event.phase === "authorization" || event.phase === "web_admission") callbacks.push(f.open(event.actionUrl));
-  }, { ...f.deps, open: async () => { assert.fail("no-open must not open a browser"); }, ...deps });
-  await Promise.all(callbacks);
-  return { code, lines: output.map(line => JSON.parse(line)) };
+  const controller = new AbortController(), output: string[] = [], callbacks: Promise<void>[] = [];
+  try {
+    const code = await main(["join", "--agent", "synthetic", "--organization", "example-team", "--profile", f.profile, "--no-open", "--json", ...extra], async () => { assert.fail("No process spawn"); }, line => {
+      output.push(line); const event = JSON.parse(line);
+      if (event.phase === "authorization" || event.phase === "web_admission") callbacks.push(cancelOnCallbackFailure(f.open(event.actionUrl), controller));
+    }, { ...f.deps, signal: controller.signal, open: async () => { assert.fail("no-open must not open a browser"); }, ...deps });
+    await Promise.all(callbacks);
+    return { code, lines: output.map(line => JSON.parse(line)) };
+  } finally { controller.abort(); await Promise.allSettled(callbacks); }
 }
 
-test("authorization events tell the human how to hand back a remote browser's address", async () => {
-  const f = fixture();
+test("authorization events tell the human how to hand back a remote browser's address", async t => {
+  const f = fixture(t);
   try {
     assert.equal(await signup(f.options, f.deps), "complete");
     const event = f.events.find(e => e.phase === "authorization")!;
@@ -376,9 +393,9 @@ test("authorization events tell the human how to hand back a remote browser's ad
   } finally { f.cleanup(); }
 });
 
-test("remote browser: the agent pastes the failed loopback address and signup completes once", async () => {
+test("remote browser: the agent pastes the failed loopback address and signup completes once", async t => {
   const { main } = await import("../cli.ts");
-  const f = fixture(), pasted: string[] = [];
+  const f = fixture(t), pasted: string[] = [];
   try {
     // The browser is elsewhere, so it reaches nothing; the human copies its final address.
     const open = async (url: string) => {
@@ -398,8 +415,8 @@ test("remote browser: the agent pastes the failed loopback address and signup co
   } finally { f.cleanup(); }
 });
 
-test("join signs up once, then only checks the configured profile with doctor", async () => {
-  const f = fixture();
+test("join signs up once, then only checks the configured profile with doctor", async t => {
+  const f = fixture(t);
   try {
     const first = await joinCli(f);
     assert.equal(first.code, 0);
@@ -419,8 +436,8 @@ test("join signs up once, then only checks the configured profile with doctor", 
   } finally { f.cleanup(); }
 });
 
-test("join resumes an existing draft with the same client instead of registering again", async () => {
-  const f = fixture(); f.state.badDiscovery = true;
+test("join resumes an existing draft with the same client instead of registering again", async t => {
+  const f = fixture(t); f.state.badDiscovery = true;
   try {
     await assert.rejects(signup(f.options, f.deps), /RESOURCE_METADATA_REFUSED/);
     const before = f.read<Draft>("onboarding.json")!; f.state.badDiscovery = false;
@@ -431,8 +448,8 @@ test("join resumes an existing draft with the same client instead of registering
   } finally { f.cleanup(); }
 });
 
-test("join keeps an uncertain registration fenced and never registers again", async () => {
-  const f = fixture(); f.state.lost = true;
+test("join keeps an uncertain registration fenced and never registers again", async t => {
+  const f = fixture(t); f.state.lost = true;
   try {
     await assert.rejects(signup(f.options, f.deps), /REGISTRATION_UNCERTAIN_DO_NOT_REREGISTER/);
     f.state.lost = false; const count = f.calls.length;
@@ -443,7 +460,7 @@ test("join keeps an uncertain registration fenced and never registers again", as
   } finally { f.cleanup(); }
 });
 
-test("join refuses a busy profile or an empty directory, and defaults the profile per agent", async () => {
+test("join refuses a busy profile or an empty directory, and defaults the profile per agent", async t => {
   const { parseArgs } = await import("../cli.ts");
   assert.equal(parseArgs(["join", "--agent", "my-agent"], "/home/someone").options.profile, "/home/someone/.local/state/concourse-v3/my-agent");
   assert.equal(parseArgs(["join", "--agent", "my-agent", "--profile", "/x/concourse-v3/p"], "").options.profile, "/x/concourse-v3/p");
@@ -452,7 +469,7 @@ test("join refuses a busy profile or an empty directory, and defaults the profil
   assert.throws(() => parseArgs(["join"], "/home/someone"), /JOIN_AGENT_NAME_REQUIRED/);
   assert.throws(() => parseArgs(["join", "--agent", "a", "--profile", "relative"], "/home/someone"), /EXPLICIT_ABSOLUTE_PROFILE_REQUIRED/);
   assert.throws(() => parseArgs(["join", "--agent", "a", "--origin", "https://other.invalid"], "/home/someone"), /INVALID_CLI_OPTION/);
-  const f = fixture();
+  const f = fixture(t);
   try {
     mkdirSync(f.profile, { recursive: true, mode: 0o700 }); chmodSync(dirname(f.profile), 0o700);
     assert.equal((await joinCli(f)).lines[0].error, "PROFILE_EXISTS_WITHOUT_SIGNUP");

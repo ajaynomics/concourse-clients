@@ -133,7 +133,10 @@ export class PrivateFiles {
   }
 }
 export class FileJournal implements Journal {
-  constructor(private files: PrivateFiles) {}
+  private files: PrivateFiles;
+  constructor(files: PrivateFiles) {
+    this.files = files;
+  }
   load(): Ledger {
     const l = this.files.read<Ledger>("ledger.json") ?? emptyLedger();
     if (l.version !== 3 || !l.batches || !l.outgoing || !l.cursors) throw new Error("Invalid v3 ledger; no automatic reset");

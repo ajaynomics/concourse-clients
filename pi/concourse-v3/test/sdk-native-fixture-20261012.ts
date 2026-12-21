@@ -13,13 +13,7 @@ export interface ScriptResult { calls?: ToolCall[]; text?: string; gate?: Return
 export type Script = (context: TranscriptContext, index: number) => ScriptResult;
 export const toolCall = (name: string, args: ToolCall["arguments"], id = name): ToolCall => ({ type: "toolCall", id, name, arguments: args });
 
-export async function bounded<T>(promise: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try { return await Promise.race([promise, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error("SYNTHETIC_FIXTURE_DEADLINE")), 5000); })]); }
-  finally { if (timer) clearTimeout(timer); }
-}
-
-export async function nativeFixture(script: Script = () => ({ text: "Synthetic turn ended without an outcome" }), input: { background?: boolean; inboxEmpty?: boolean; second?: boolean; toolLoadout?: "codemode" | "restored" | "excluded" | "allowlisted" | "only"; defaultSystemPrompt?: boolean } = {}) {
+export async function nativeFixture(script: Script = () => ({ text: "Synthetic turn ended without an outcome" }), input: { background?: boolean; inboxEmpty?: boolean; pollInbox?: boolean; second?: { beforeStart(server: WireFixture): void }; toolLoadout?: "codemode" | "restored" | "excluded" | "allowlisted" | "only"; defaultSystemPrompt?: boolean } = {}) {
   // All transient SDK/profile/ledger files are private and under the assigned package's test directory.
   const base = mkdtempSync(join(dirname(fileURLToPath(import.meta.url)), "tmp-sdk-native-20261012-"));
   const root = join(base, "concourse-v3", "sdk-native"), agentDir = join(base, "agent"), cwd = join(base, "workspace");
@@ -37,13 +31,12 @@ export async function nativeFixture(script: Script = () => ({ text: "Synthetic t
     second.files.write("config.json", secondConfig);
     second.files.write("tokens.json", { access: syntheticToken, expires: Date.now() + 3600000, resource: secondConfig.origin, clientId: config.oauthClientId, issuer: config.issuer });
   }
+  const servers = second ? [server, second.server] : [server];
+  if (input.pollInbox === false) for (const wire of servers) wire.doorbellUnavailable = true;
   const route: typeof server.fetch = (url, init) => (second && new URL(url instanceof Request ? url.url : String(url)).origin === secondConfig.origin ? second.server : server).fetch(url, init);
   const guard = outboundGuard(route), settings = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off", packages: [], defaultProjectTrust: "never", enableAnalytics: false, enableInstallTelemetry: false, ...(input.toolLoadout ? { defaultTools: ["codemode"] } : {}) });
   const contexts: TranscriptContext[] = [], observed: unknown[] = [], errors: unknown[] = [], events: any[] = [];
-  const settled = () => {
-    const d = deferred<void>(); const unsubscribe = session.subscribe(e => { if (e.type === "agent_settled") { unsubscribe(); d.resolve(); } }); return d.promise;
-  };
-  let aborted = 0, session!: AgentSession, api!: ExtensionAPI;
+  let aborted = 0, closing = false, session: AgentSession | undefined, api!: ExtensionAPI;
   const gates = new Set<ReturnType<typeof deferred<void>>>();
   const provider: Provider = { id: fakeModel.provider, name: "Synthetic fixture provider", getModels: () => [fakeModel],
     auth: { apiKey: { name: "No credential access", resolve: async () => ({ auth: { apiKey: "synthetic-only" }, source: "fixture" }), check: async () => ({ type: "api_key", source: "fixture" }) } },
@@ -51,7 +44,8 @@ export async function nativeFixture(script: Script = () => ({ text: "Synthetic t
     streamSimple(model, context, options) {
       assert.equal(model.provider, fakeModel.provider); assert.equal(model.id, fakeModel.id);
       const index = contexts.length; contexts.push(structuredClone(context));
-      const result = script(context, index); if (result.gate) gates.add(result.gate);
+      const result = script(context, index);
+      if (result.gate) { if (closing) result.gate.resolve(); else gates.add(result.gate); }
       const stream = createAssistantMessageEventStream();
       const message: AssistantMessage = { role: "assistant", api: fakeModel.api, provider: fakeModel.provider, model: fakeModel.id, timestamp: Date.now(), stopReason: "pending", content: [], usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
       void (async () => {
@@ -81,7 +75,24 @@ export async function nativeFixture(script: Script = () => ({ text: "Synthetic t
       return stream;
     },
   };
+  async function dispose() {
+    closing = true;
+    for (const gate of gates) gate.resolve();
+    for (const wire of servers) for (const gate of wire.operationGates.values()) gate.resolve();
+    try {
+      if (session) {
+        try { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
+        finally { try { await session.waitForIdle(); } finally { session.dispose(); } }
+      }
+    } finally {
+      for (const wire of servers) wire.close();
+      second?.files.close(); files.close();
+      try { guard.close(); } finally { rmSync(base, { recursive: true, force: true }); }
+    }
+  }
   try {
+    // Startup can offer mail immediately; arm wire observations before binding.
+    if (second) input.second!.beforeStart(second.server);
     // Use the real prompt builder only when a test checks model-facing guidelines.
     const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager: settings, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, ...(input.defaultSystemPrompt ? {} : { systemPrompt: "Synthetic SDK test; no external tool/provider execution" }), appendSystemPrompt: [], extensionFactories: [...(input.toolLoadout ? [createCodemodeExtension({ models: false, mode: input.toolLoadout === "only" ? "only" : "on" })] : []), v3Extension, pi => {
       api = pi; pi.registerProvider(provider);
@@ -99,22 +110,34 @@ export async function nativeFixture(script: Script = () => ({ text: "Synthetic t
     const created = await createAgentSession({ cwd, agentDir, modelRuntime, model: fakeModel, resourceLoader: loader, settingsManager: settings, sessionManager, ...(input.toolLoadout ? {} : { noTools: "builtin" as const }), ...(input.toolLoadout === "allowlisted" ? { tools: ["codemode"] } : {}), ...(input.toolLoadout === "excluded" ? { excludeTools: ["concourse_v3_*"] } : {}), thinkingLevel: "off" });
     session = created.session;
     session.subscribe(e => events.push(e));
+    const settled = () => {
+      const d = deferred<void>(); const unsubscribe = created.session.subscribe(e => { if (e.type === "agent_settled") { unsubscribe(); d.resolve(); } }); return d.promise;
+    };
     session.extensionRunner.setFlagValue("concourse-v3-profile", [join(root, "config.json"), ...(second ? [join(secondRoot, "config.json")] : [])].join(","));
     const activeBeforeBind = session.getActiveToolNames();
     await session.bindExtensions({ mode: "print", onError: e => errors.push(e) });
     assert.equal(session.model?.provider, fakeModel.provider);
     if (!input.toolLoadout) assert.ok(session.getActiveToolNames().includes("concourse_v3_reply"));
-    await session.prompt("/concourse-v3 refresh");
+    // A startup turn can defer a slash command. Wait for the SDK to handle it, not just queue it.
+    if (input.pollInbox !== false) {
+      const swept = deferred<void>();
+      const refresh = session.prompt("/concourse-v3 refresh", { preflightResult: result => {
+        if (result === "handled") swept.resolve();
+        else swept.reject(new Error(`SDK startup refresh: expected handled, got ${result}`));
+      } });
+      await Promise.all([refresh, swept.promise]);
+      assert.deepEqual(errors, [], "SDK startup refresh reported an extension error");
+      for (const wire of servers) assert.ok(wire.pageTokens.includes(""), `SDK startup refresh did not read ${wire.config.origin}'s inbox`);
+    }
     return { base, root, files, server, second: second && { ...second, journal: new FileJournal(second.files) }, session, api, contexts, observed, errors, events, guard, settled, activeBeforeBind, journal: new FileJournal(files), get aborted() { return aborted; },
       async cleanup() {
-        for (const gate of gates) gate.resolve(); for (const gate of server.operationGates.values()) gate.resolve();
-        await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-        await session.waitForIdle(); session.dispose(); server.close(); second?.server.close(); second?.files.close(); files.close(); guard.close(); rmSync(base, { recursive: true, force: true });
+        await dispose();
+        if (input.pollInbox === false) for (const wire of servers) assert.deepEqual(wire.pageTokens, [], "tool-only SDK case did not need an inbox sweep");
       },
     };
   } catch (e) {
-    for (const gate of gates) gate.resolve(); for (const gate of server.operationGates.values()) gate.resolve();
-    if (session) { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); session.dispose(); }
-    server.close(); second?.server.close(); second?.files.close(); files.close(); guard.close(); rmSync(base, { recursive: true, force: true }); throw e;
+    try { await dispose(); }
+    catch (cleanupError) { throw new AggregateError([e, cleanupError], "SDK setup and cleanup failed"); }
+    throw e;
   }
 }

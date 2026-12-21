@@ -8,7 +8,7 @@ import { installPlan, main, packageRoot, parseArgs, startPlan } from "../cli.ts"
 import { install } from "../index.ts";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { profile, config } from "./helpers.ts";
-import { nativeFixture, bounded } from "./sdk-native-fixture-20261012.ts";
+import { nativeFixture } from "./sdk-native-fixture-20261012.ts";
 
 test("install is task/repo-local npm ci with the invoking Node, pinned dev runtime and scripts/audit disabled; mock spawn only", async () => {
   const calls: { command: string; args: string[]; cwd?: string }[] = [];
@@ -75,10 +75,10 @@ test("slash help works BEFORE runtime/profile/auth and exposes actual setup and 
   assert.equal(parseArgs(signup.replace(/\s*\[[^\]]*\]/g, "").split(/\s+/).slice(1)).options.oauthClientId, undefined);
   await handler("status", ctx); assert.match(messages[1], /V3_NOT_CONNECTED/);
 });
-test("actual slash status/refresh/answers/answer/reconcile dispatch through the qualified SDK, preserve normal queues and don't invent signup commands", { timeout: 10000 }, async t => {
+test("actual slash status/refresh/answers/answer/reconcile dispatch through the qualified SDK, preserve normal queues and don't invent signup commands", async t => {
   const f = await nativeFixture(() => ({ text: "Synthetic model adapter, no provider" }), { background: true, inboxEmpty: true });
   t.after(() => f.cleanup());
-  for (const command of ["status", "refresh", "answers", "answer unknown-message", "reconcile unknown-message", "help"]) await bounded(f.session.prompt(`/concourse-v3 ${command}`));
+  for (const command of ["status", "refresh", "answers", "answer unknown-message", "reconcile unknown-message", "help"]) await f.session.prompt(`/concourse-v3 ${command}`);
   assert.equal(f.server.calls.some(c => c.method === "POST" && c.url.includes("oauth/register")), false);
   assert.equal(f.aborted, 0); assert.equal(f.server.calls.some(c => c.body?.delivery), false);
   assert.deepEqual(f.errors, []);

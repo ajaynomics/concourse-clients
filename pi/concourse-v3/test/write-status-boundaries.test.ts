@@ -7,7 +7,7 @@ import { PrivateFiles, emptyLedger } from "../src/storage.ts";
 import { SafeError } from "../src/http.ts";
 import { attention, statusLine } from "../src/status.ts";
 import type { Ledger } from "../src/types.ts";
-import { nativeFixture, bounded } from "./sdk-native-fixture-20261012.ts";
+import { nativeFixture } from "./sdk-native-fixture-20261012.ts";
 import { deferred } from "./helpers.ts";
 
 // Real SDK registration/context, Client/A2A SDK, Replies/Outbox and descriptor-rooted
@@ -39,7 +39,7 @@ async function assertStaleOperations(f: Fixture) {
 
 for (const operation of ["send", "reply"] as const) {
   test(`registered ${operation}: known acceptance/artifact and do-not-repeat warning survive lock loss at local save`, async t => {
-    const f = await nativeFixture(undefined, { inboxEmpty: true });
+    const f = await nativeFixture(undefined, { inboxEmpty: true, pollInbox: false });
     const originalWrite = PrivateFiles.prototype.write;
     let faulted = false;
     t.mock.method(PrivateFiles.prototype, "write", function (this: PrivateFiles, name: string, value: unknown) {
@@ -78,7 +78,7 @@ for (const operation of ["send", "reply"] as const) {
 }
 
 test("registered reads retain the post-result fence; no new writes or reads follow a stale read", async t => {
-  const f = await nativeFixture(undefined, { inboxEmpty: true }), original = Client.prototype.find;
+  const f = await nativeFixture(undefined, { inboxEmpty: true, pollInbox: false }), original = Client.prototype.find;
   t.mock.method(Client.prototype, "find", async function (this: Client, query?: string) {
     const value = await original.call(this, query); replaceLock(f); return value;
   });
@@ -89,7 +89,7 @@ test("registered reads retain the post-result fence; no new writes or reads foll
 });
 
 test("registered send/reply unknown HTTP responses still throw, never fabricate accepted receipts", async t => {
-  const f = await nativeFixture(undefined, { inboxEmpty: true });
+  const f = await nativeFixture(undefined, { inboxEmpty: true, pollInbox: false });
   try {
     f.server.rpcFailure = "lost";
     await assert.rejects(execute(f, "send", { to: "other/sender", parts: [{ text: "unknown send" }] }), (e: unknown) => e instanceof SafeError && e.uncertain && /SEND_UNCONFIRMED/.test(e.code));
@@ -125,7 +125,7 @@ test("prepared and uncertain intents count as unconfirmed, including footer star
 });
 
 test("SDK restart/registered status exposes crash-left intents without replay, network writes or content/ID loss", async t => {
-  const f = await nativeFixture(undefined, { inboxEmpty: true });
+  const f = await nativeFixture(undefined, { inboxEmpty: true, pollInbox: false });
   const runner = f.session.extensionRunner, notifications: string[] = [], footers: string[] = [];
   const gate = deferred<void>(), entered = deferred<void>(), originalIdentity = Client.prototype.identity;
   try {
@@ -155,6 +155,6 @@ test("SDK restart/registered status exposes crash-left intents without replay, n
   } finally {
     // Invalidate before releasing the synthetic read; shutdown drains its own I/O.
     const shutdown = runner.emit({ type: "session_shutdown", reason: "quit" }); gate.resolve();
-    await bounded(shutdown); t.mock.restoreAll(); await f.cleanup();
+    try { await shutdown; } finally { t.mock.restoreAll(); await f.cleanup(); }
   }
 });

@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, statSync, symlinkSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,6 +10,7 @@ import { createProfile, PrivateFiles } from "../src/storage.ts";
 import { Loopback } from "../src/loopback.ts";
 import { onboardingIdentity, safeFetch, SafeError, validOrganizationSlug, type Fetch } from "../src/http.ts";
 import { response } from "./helpers.ts";
+import { callbackClock, cancelOnCallbackFailure, expireCallback } from "./callback-clock.ts";
 
 const origin = "https://concourse.invalid";
 const access = "synthetic.access.secret", refresh = "synthetic.refresh.secret", code = "synthetic-code-secret";
@@ -24,7 +25,8 @@ function callback(url: string, options: { method?: string; host?: string; path?:
     r.once("error", reject); r.end();
   });
 }
-function fixture() {
+function fixture(t: TestContext) {
+  const clock = callbackClock(t);
   const base = mkdtempSync(join(tmpdir(), "concourse-onboarding-")), root = join(base, "concourse-v3", "my-agent");
   const events: SetupEvent[] = [];
   const calls: { path: string; init?: RequestInit }[] = [];
@@ -86,12 +88,20 @@ function fixture() {
   };
   const deps: SetupDependencies = { fetchImpl, open, emit: e => events.push(e), timeoutMs: 1000 };
   function read<T>(name: string): T | undefined { const files = new PrivateFiles(root); try { return files.read<T>(name); } finally { files.close(); } }
-  return { base, root, state, calls, events, fetchImpl, open, deps, read, options: { profile: root, origin, agent: "my-agent", oauthClientId: provisionedUid }, cleanup: () => rmSync(base, { recursive: true, force: true }) };
+  return { base, root, clock, state, calls, events, fetchImpl, open, deps, read, options: { profile: root, origin, agent: "my-agent", oauthClientId: provisionedUid }, cleanup: () => rmSync(base, { recursive: true, force: true }) };
 }
 
-test("fresh organization signup and doctor produce a configuration the runtime accepts", async () => {
+async function timeoutSignup(f: ReturnType<typeof fixture>) {
+  const window = 20;
+  f.state.pauseOAuth = true;
+  await assert.rejects(expireCallback(f.clock, window, (ready, signal) => signup(f.options, {
+    ...f.deps, timeoutMs: window, signal, open: async url => { await f.open(url); ready(); },
+  })), /CALLBACK_TIMEOUT/);
+}
+
+test("fresh organization signup and doctor produce a configuration the runtime accepts", async t => {
   const { openProfile } = await import("../src/runtime.ts");
-  const f = fixture(); f.state.admitted = false; f.state.members = ["example-team"];
+  const f = fixture(t); f.state.admitted = false; f.state.members = ["example-team"];
   try {
     assert.equal(await signup(f.options, f.deps), "complete");
     assert.deepEqual(f.events.map(e => e.phase), ["authorization", "web_admission", "complete"]);
@@ -106,8 +116,8 @@ test("fresh organization signup and doctor produce a configuration the runtime a
   } finally { f.cleanup(); }
 });
 
-test("signup: provisioned public UID -> PKCE without DCR -> web admission hint -> authenticated identity -> naming -> strict config; no secrets in output", async () => {
-  const f = fixture(); f.state.admitted = false;
+test("signup: provisioned public UID -> PKCE without DCR -> web admission hint -> authenticated identity -> naming -> strict config; no secrets in output", async t => {
+  const f = fixture(t); f.state.admitted = false;
   try {
     assert.equal(await signup(f.options, f.deps), "complete");
     assert.deepEqual(f.events.map(e => e.phase), ["authorization", "web_admission", "complete"]);
@@ -128,8 +138,8 @@ test("signup: provisioned public UID -> PKCE without DCR -> web admission hint -
     assert.equal(readFileSync(join(f.root, "config.json"), "utf8"), saved);
   } finally { f.cleanup(); }
 });
-test("multiple memberships: noninteractive choice, same provisioned UID/tokens on explicit resume, never first-org auto-selection", async () => {
-  const f = fixture(); f.state.members = ["first", "chosen"];
+test("multiple memberships: noninteractive choice, same provisioned UID/tokens on explicit resume, never first-org auto-selection", async t => {
+  const f = fixture(t); f.state.members = ["first", "chosen"];
   try {
     const callbacks: Promise<void>[] = [];
     const emit = (e: SetupEvent) => { f.events.push(e); if (e.phase === "authorization") callbacks.push(f.open(e.actionUrl)); };
@@ -142,8 +152,8 @@ test("multiple memberships: noninteractive choice, same provisioned UID/tokens o
     assert.equal(f.calls.filter(c => c.path === "/oauth/register").length, 0); assert.equal(f.calls.filter(c => c.path === "/oauth/token").length, 1);
   } finally { f.cleanup(); }
 });
-test("explicit organization bypasses web bridge for existing membership; bound client conflict refuses and never re-registers", async () => {
-  const f = fixture(); f.state.members = ["first", "chosen"]; f.state.cardApplied = false; f.state.cardLost = true;
+test("explicit organization bypasses web bridge for existing membership; bound client conflict refuses and never re-registers", async t => {
+  const f = fixture(t); f.state.members = ["first", "chosen"]; f.state.cardApplied = false; f.state.cardLost = true;
   try {
     await assert.rejects(signup({ ...f.options, organization: "chosen" }, f.deps), /CARD_WRITE_UNCONFIRMED/);
     assert.equal(f.events.some(e => e.phase === "web_admission"), false);
@@ -153,7 +163,7 @@ test("explicit organization bypasses web bridge for existing membership; bound c
     assert.equal(f.read("config.json"), undefined);
   } finally { f.cleanup(); }
 });
-test("metadata refuses resource/issuer substitutions, weak PKCE, absent iss and endpoint tunneling without sending any credentials", async () => {
+test("metadata refuses resource/issuer substitutions, weak PKCE, absent iss and endpoint tunneling without sending any credentials", async t => {
   const cases = [
     { resource: { ...resourceMetadata, resource: "https://wrong.invalid" } },
     { resource: { ...resourceMetadata, authorization_servers: ["https://attacker.invalid"] } },
@@ -172,8 +182,8 @@ test("metadata refuses resource/issuer substitutions, weak PKCE, absent iss and 
   }
   await assert.rejects(discover(origin, async () => new Response(null, { status: 302, headers: { location: "https://attacker.invalid" } })), /REDIRECT_REFUSED/);
 });
-test("metadata failure remains resumable on the same callback port without registration", async () => {
-  const f = fixture();
+test("metadata failure remains resumable on the same callback port without registration", async t => {
+  const f = fixture(t);
   try {
     await assert.rejects(signup(f.options, { ...f.deps, fetchImpl: async () => response({ resource: "wrong" }) }), /RESOURCE_METADATA_REFUSED/);
     const first = f.read<Draft>("onboarding.json")!; assert.equal(first.version, 2); assert.equal(first.registration, "provisioned"); assert.equal(first.oauthClientId, provisionedUid); assert.equal(first.metadata, undefined);
@@ -185,8 +195,8 @@ test("metadata failure remains resumable on the same callback port without regis
     assert.equal(f.calls.filter(c => c.path === "/oauth/register").length, 0);
   } finally { f.cleanup(); }
 });
-test("strict loopback callback method/host/path/query/state/iss; invalid callbacks don't consume pending and duplicates can't exchange twice", async () => {
-  const f = fixture();
+test("strict loopback callback method/host/path/query/state/iss; invalid callbacks don't consume pending and duplicates can't exchange twice", async t => {
+  const f = fixture(t);
   try {
     const open = async (url: string) => {
       const action = new URL(url), target = new URL(action.searchParams.get("redirect_uri")!);
@@ -205,11 +215,11 @@ test("strict loopback callback method/host/path/query/state/iss; invalid callbac
     await signup(f.options, { ...f.deps, open }); assert.equal(f.calls.filter(c => c.path === "/oauth/token").length, 1);
   } finally { f.cleanup(); }
 });
-test("timeout cleans listener, saves provisioned UID/PKCE; busy exact resume port fails without replacing client", async () => {
-  const f = fixture(); f.state.pauseOAuth = true;
+test("timeout cleans listener, saves provisioned UID/PKCE; busy exact resume port fails without replacing client", async t => {
+  const f = fixture(t);
   const busy = new Loopback();
   try {
-    await assert.rejects(signup(f.options, { ...f.deps, timeoutMs: 20 }), /CALLBACK_TIMEOUT/);
+    await timeoutSignup(f);
     const draft = f.read<Draft>("onboarding.json")!, firstUrl = (f.events[0] as { actionUrl: string }).actionUrl;
     await assert.rejects(callback(draft.redirectUri), /ECONNREFUSED/);
     await busy.bind(Number(new URL(draft.redirectUri).port)); const count = f.calls.length;
@@ -222,8 +232,8 @@ test("timeout cleans listener, saves provisioned UID/PKCE; busy exact resume por
     assert.equal(f.read<Draft>("onboarding.json")!.oauthClientId, provisionedUid);
   } finally { await busy.close(); f.cleanup(); }
 });
-test("cancel aborts listener wait and shares runtime kernel lock until cleanup", async () => {
-  const f = fixture(), controller = new AbortController();
+test("cancel aborts listener wait and shares runtime kernel lock until cleanup", async t => {
+  const f = fixture(t), controller = new AbortController();
   try {
     const open = async () => {
       const second = new PrivateFiles(f.root);
@@ -235,18 +245,18 @@ test("cancel aborts listener wait and shares runtime kernel lock until cleanup",
     assert.equal(f.calls.filter(c => c.path === "/oauth/token").length, 0);
   } finally { f.cleanup(); }
 });
-test("malformed explicit provisioned UID is refused before profile creation, metadata or browser output", async () => {
+test("malformed explicit provisioned UID is refused before profile creation, metadata or browser output", async t => {
   for (const oauthClientId of [null, 123, "", "bad.client", "https://client.invalid", "with space", "bad/client", "é", "a\n", "a".repeat(2049)]) {
-    const f = fixture();
+    const f = fixture(t);
     try {
       await assert.rejects(signup({ ...f.options, oauthClientId: oauthClientId as SignupOptions["oauthClientId"] }, f.deps), (e: unknown) => e instanceof SafeError && e.code === "PROVISIONED_CLIENT_ID_REQUIRED" && !e.uncertain && !e.message.includes("bad.client"));
       assert.equal(existsSync(f.root), false); assert.equal(f.calls.length, 0); assert.deepEqual(f.events, []);
     } finally { f.cleanup(); }
   }
 });
-test("provisioned UID is bounded opaque input, not a URL or an agent handle", async () => {
+test("provisioned UID is bounded opaque input, not a URL or an agent handle", async t => {
   for (const oauthClientId of ["A", "_", "-", "Ab_9-", "A".repeat(2048)]) {
-    const f = fixture();
+    const f = fixture(t);
     try {
       await assert.rejects(signup({ ...f.options, oauthClientId }, { ...f.deps, fetchImpl: async () => response({ resource: "wrong" }) }), /RESOURCE_METADATA_REFUSED/);
       assert.equal(f.read<Draft>("onboarding.json")!.oauthClientId, oauthClientId);
@@ -255,10 +265,10 @@ test("provisioned UID is bounded opaque input, not a URL or an agent handle", as
     } finally { f.cleanup(); }
   }
 });
-test("programmatic resume rejects every supplied client override, including the same UID, without touching the saved intent", async () => {
-  const f = fixture(); f.state.pauseOAuth = true;
+test("programmatic resume rejects every supplied client override, including the same UID, without touching the saved intent", async t => {
+  const f = fixture(t);
   try {
-    await assert.rejects(signup(f.options, { ...f.deps, timeoutMs: 20 }), /CALLBACK_TIMEOUT/);
+    await timeoutSignup(f);
     const names = ["onboarding.json", "oauth-pending.json"], saved = names.map(name => readFileSync(join(f.root, name)));
     const count = f.calls.length, events = f.events.length;
     for (const oauthClientId of [provisionedUid, "other-UID", "", "synthetic.private.input"]) {
@@ -269,9 +279,9 @@ test("programmatic resume rejects every supplied client override, including the 
     assert.equal(f.read("tokens.json"), undefined); assert.equal(f.read("oauth-exchange.json"), undefined);
   } finally { f.cleanup(); }
 });
-test("all legacy v1 DCR drafts are fenced before network/intent changes; uncertainty and original bytes survive", async () => {
+test("all legacy v1 DCR drafts are fenced before network/intent changes; uncertainty and original bytes survive", async t => {
   for (const registration of ["unattempted", "registered", "uncertain"]) for (const withMetadata of [false, true]) {
-    const f = fixture(); createProfile(f.root); const files = new PrivateFiles(f.root);
+    const f = fixture(t); createProfile(f.root); const files = new PrivateFiles(f.root);
     const metadata = { issuer: EXPECTED_ISSUER, authorizationEndpoint: issuerMetadata.authorization_endpoint, tokenEndpoint: issuerMetadata.token_endpoint, registrationEndpoint: issuerMetadata.registration_endpoint };
     try {
       files.write("onboarding.json", { version: 1, origin, agent: "my-agent", redirectUri: "http://127.0.0.1:4444/callback", registration, ...(withMetadata ? { metadata } : {}), ...(registration === "registered" ? { oauthClientId: "synthetic-legacy-client" } : {}), card: "unattempted" });
@@ -287,8 +297,8 @@ test("all legacy v1 DCR drafts are fenced before network/intent changes; uncerta
     } finally { files.close(); f.cleanup(); }
   }
 });
-test("uncertain code exchange cannot regenerate authorization or re-register on resume", async () => {
-  const f = fixture(); f.state.exchangeLost = true;
+test("uncertain code exchange cannot regenerate authorization or re-register on resume", async t => {
+  const f = fixture(t); f.state.exchangeLost = true;
   try {
     await assert.rejects(signup(f.options, { ...f.deps, open: async url => { const u = new URL(url), target = new URL(u.searchParams.get("redirect_uri")!); target.search = new URLSearchParams({ code, state: u.searchParams.get("state")!, iss: EXPECTED_ISSUER }).toString(); assert.equal(await callback(target.href), 400); } }), /TRANSPORT_FAILED/);
     assert.equal(f.read("oauth-exchange.json"), undefined);
@@ -298,9 +308,9 @@ test("uncertain code exchange cannot regenerate authorization or re-register on 
     assert.equal(JSON.stringify(f.events).includes(access), false);
   } finally { f.cleanup(); }
 });
-test("unknown card PATCH reconciles authoritative identity; absent result stays fenced across resume", async () => {
+test("unknown card PATCH reconciles authoritative identity; absent result stays fenced across resume", async t => {
   for (const applied of [true, false]) {
-    const f = fixture(); f.state.cardLost = true; f.state.cardApplied = applied;
+    const f = fixture(t); f.state.cardLost = true; f.state.cardApplied = applied;
     try {
       if (applied) assert.equal(await signup(f.options, f.deps), "complete");
       else {
@@ -314,9 +324,9 @@ test("unknown card PATCH reconciles authoritative identity; absent result stays 
     } finally { f.cleanup(); }
   }
 });
-test("immutable handle mismatch, client/owner/agent substitution and known card refusal cannot finalize or rename/rebind", async () => {
+test("immutable handle mismatch, client/owner/agent substitution and known card refusal cannot finalize or rename/rebind", async t => {
   for (const kind of ["handle", "client", "owner", "agent", "refused"]) {
-    const f = fixture();
+    const f = fixture(t);
     if (kind === "handle") f.state.handle = "different-agent";
     if (kind === "owner") f.state.identityChange = true;
     if (kind === "refused") { f.state.handle = "my-agent"; f.state.cardRefused = true; }
@@ -334,8 +344,8 @@ test("immutable handle mismatch, client/owner/agent substitution and known card 
     } finally { f.cleanup(); }
   }
 });
-test("web hint is untrusted: browser membership cannot authorize terminal token; reject account/org disagreement", async () => {
-  const f = fixture(); f.state.admitted = false;
+test("web hint is untrusted: browser membership cannot authorize terminal token; reject account/org disagreement", async t => {
+  const f = fixture(t); f.state.admitted = false;
   try {
     const open = async (url: string) => {
       if (new URL(url).pathname === "/oauth/authorize") return f.open(url);
@@ -345,15 +355,15 @@ test("web hint is untrusted: browser membership cannot authorize terminal token;
     assert.equal(f.calls.filter(c => c.path === "/api/card").length, 0); assert.equal(f.read("config.json"), undefined);
   } finally { f.cleanup(); }
 });
-test("onboarding errors are narrow, bounded and schema validated; runtime errors remain discarded", async () => {
+test("onboarding errors are narrow, bounded and schema validated; runtime errors remain discarded", async t => {
   const choices = { error: "organization_required", message: "Choose", organizations: [{ slug: "team", name: "Team" }] };
   const result = await onboardingIdentity(origin, access, undefined, async () => response(choices, 409)); assert.equal(result.status, 409);
   await assert.rejects(safeFetch(origin, async () => response(choices, 409))(`${origin}/api/identity`), /HTTP_REFUSED/);
   for (const b of ["x".repeat(33000), { error: "arbitrary-error" }, { ...choices, organizations: [{ slug: "../escape", name: "x" }] }, { ...choices, organizations: [{ slug: "team", name: "\u001b[2J" }] }, { ...choices, organizations: [choices.organizations[0], choices.organizations[0]] }]) await assert.rejects(onboardingIdentity(origin, access, undefined, async () => response(b, 409)));
   await assert.rejects(onboardingIdentity(origin, access, undefined, async () => response({ error: "not_a_member" }, 401)), /HTTP_REFUSED/);
 });
-test("bootstrap rejects nonexplicit paths, existing profiles, symlink parents, public parent permissions and never imports old config", () => {
-  const f = fixture();
+test("bootstrap rejects nonexplicit paths, existing profiles, symlink parents, public parent permissions and never imports old config", t => {
+  const f = fixture(t);
   try {
     for (const path of ["relative/concourse-v3/agent", join(f.base, "other", "agent"), `${f.root}/../other`, join(f.base, "concourse-v3", "..")]) assert.throws(() => createProfile(path));
     const elsewhere = join(f.base, "elsewhere"); mkdirSync(elsewhere, { mode: 0o700 }); symlinkSync(elsewhere, join(f.base, "link"));
@@ -366,8 +376,8 @@ test("bootstrap rejects nonexplicit paths, existing profiles, symlink parents, p
     assert.throws(() => createProfile(join(badParent, "agent")), /parent.*0700/);
   } finally { f.cleanup(); }
 });
-test("auth-only configuration works before identity; final Config never accepts placeholders/missing identity", () => {
-  const f = fixture(); createProfile(f.root); const files = new PrivateFiles(f.root);
+test("auth-only configuration works before identity; final Config never accepts placeholders/missing identity", t => {
+  const f = fixture(t); createProfile(f.root); const files = new PrivateFiles(f.root);
   try {
     const c = { version: 3 as const, origin, issuer: EXPECTED_ISSUER, tokenEndpoint: issuerMetadata.token_endpoint, authorizationEndpoint: issuerMetadata.authorization_endpoint, oauthClientId: "synthetic", auth: { kind: "oauth" as const, redirectUri: "http://127.0.0.1:4444/callback" } };
     assert.doesNotThrow(() => new TokenClient(c, files, async () => { throw new Error("No calls allowed"); }));
@@ -375,7 +385,7 @@ test("auth-only configuration works before identity; final Config never accepts 
   } finally { files.close(); f.cleanup(); }
 });
 
-test("invalid v2 provisioned draft shapes are refused before network and preserve draft/pending bytes", async () => {
+test("invalid v2 provisioned draft shapes are refused before network and preserve draft/pending bytes", async t => {
   const valid = { version: 2, origin, agent: "my-agent", redirectUri: "http://127.0.0.1:4444/callback", registration: "provisioned", oauthClientId: provisionedUid, card: "unattempted" };
   const invalids = [
     { version: 3 }, { oauthClientId: undefined }, { oauthClientId: null }, { oauthClientId: 123 }, { oauthClientId: "" }, { oauthClientId: "bad.client" }, { oauthClientId: "x".repeat(2049) },
@@ -383,7 +393,7 @@ test("invalid v2 provisioned draft shapes are refused before network and preserv
     { redirectUri: "http://localhost:4444/callback" }, { redirectUri: "http://127.0.0.1:0/callback" }, { redirectUri: "http://127.0.0.1:4444/elsewhere" },
   ];
   for (const invalid of invalids) {
-    const f = fixture(); createProfile(f.root); const files = new PrivateFiles(f.root);
+    const f = fixture(t); createProfile(f.root); const files = new PrivateFiles(f.root);
     try {
       files.write("onboarding.json", { ...valid, ...invalid }); files.write("oauth-pending.json", { verifier: "synthetic-private-pending" }); files.close();
       const names = ["onboarding.json", "oauth-pending.json"], saved = names.map(name => readFileSync(join(f.root, name)));
@@ -393,11 +403,11 @@ test("invalid v2 provisioned draft shapes are refused before network and preserv
     } finally { files.close(); f.cleanup(); }
   }
 });
-test("provisioned resume preserves pending and token resource/issuer/client/redirect binding fences without DCR", async () => {
+test("provisioned resume preserves pending and token resource/issuer/client/redirect binding fences without DCR", async t => {
   for (const field of ["resource", "issuer", "clientId", "redirectUri", "token-clientId"]) {
-    const f = fixture(); f.state.pauseOAuth = true;
+    const f = fixture(t);
     try {
-      await assert.rejects(signup(f.options, { ...f.deps, timeoutMs: 20 }), /CALLBACK_TIMEOUT/);
+      await timeoutSignup(f);
       const files = new PrivateFiles(f.root);
       const name = field === "token-clientId" ? "tokens.json" : "oauth-pending.json";
       try {
@@ -411,18 +421,21 @@ test("provisioned resume preserves pending and token resource/issuer/client/redi
     } finally { f.cleanup(); }
   }
 });
-test("setup bridge callback separately checks fresh state, host, method, exact query and safe organization", async () => {
+test("setup bridge callback separately checks fresh state, host, method, exact query and safe organization", async t => {
+  const clock = callbackClock(t);
   const listener = new Loopback(); await listener.bind();
   try {
     const state = "s".repeat(43), wait = listener.wait("/setup-complete", state, 1000);
+    assert.deepEqual(clock.pending(), [1000]);
     const valid = new URLSearchParams({ state, organization: "team" }), base = `http://127.0.0.1:${listener.port}/setup-complete?${valid}`;
     for (const options of [{ method: "POST" }, { host: "evil.invalid" }, { path: `/setup-complete?${valid}&organization=other` }, { path: `/setup-complete?${valid}&identity=forged` }, { path: "/setup-complete?state=wrong&organization=team" }, { path: `/setup-complete?${new URLSearchParams({ state, organization: "../evil" })}` }]) assert.equal(await callback(base, options), 400);
     assert.equal(await callback(base), 200); assert.equal((await wait).get("organization"), "team");
+    assert.deepEqual(clock.pending(), []);
     assert.equal(await callback(base), 400);
   } finally { await listener.close(); }
 });
-test("known card refusal stays refused on resume even when an existing handle matches", async () => {
-  const f = fixture(); f.state.handle = "my-agent"; f.state.cardRefused = true;
+test("known card refusal stays refused on resume even when an existing handle matches", async t => {
+  const f = fixture(t); f.state.handle = "my-agent"; f.state.cardRefused = true;
   try {
     await assert.rejects(signup(f.options, f.deps), /CARD_WRITE_REFUSED/);
     assert.equal(f.read<Draft>("onboarding.json")!.card, "refused");
@@ -431,9 +444,9 @@ test("known card refusal stays refused on resume even when an existing handle ma
     assert.equal(f.calls.length, before); assert.equal(f.read("config.json"), undefined);
   } finally { f.cleanup(); }
 });
-test("actual CLI JSON phases and doctor are nonsecret; token exchange uncertainty redacts provider text and never registers", async () => {
+test("actual CLI JSON phases and doctor are nonsecret; token exchange uncertainty redacts provider text and never registers", async t => {
   const { main } = await import("../cli.ts");
-  const f = fixture(), output: string[] = []; f.state.admitted = false;
+  const f = fixture(t), output: string[] = []; f.state.admitted = false;
   try {
     const noSpawn = async () => { throw new Error("No process operations permitted"); };
     assert.equal(await main(["signup", "--origin", origin, "--agent", "my-agent", "--oauth-client-id", provisionedUid, "--profile", f.root, "--json"], noSpawn, line => output.push(line), f.deps), 0);
@@ -451,8 +464,8 @@ test("actual CLI JSON phases and doctor are nonsecret; token exchange uncertaint
     assert.equal(f.calls.filter(c => c.path === "/oauth/register").length, 0);
   } finally { f.cleanup(); }
 });
-test("signup refuses a config that appears during onboarding rather than overwrite a configured identity", async () => {
-  const f = fixture(), existing = { version: 3, owner: "preserved-owner", agent: "preserved-agent" };
+test("signup refuses a config that appears during onboarding rather than overwrite a configured identity", async t => {
+  const f = fixture(t), existing = { version: 3, owner: "preserved-owner", agent: "preserved-agent" };
   const transport: Fetch = async (u, init) => {
     const r = await f.fetchImpl(u, init);
     if (String(u).endsWith("/api/card")) {
@@ -466,17 +479,22 @@ test("signup refuses a config that appears during onboarding rather than overwri
   } finally { f.cleanup(); }
 });
 
-test("authorization denial promptly releases signup listener/lock, does not exchange, and resumes the same unexchanged intent", { timeout: 3000 }, async t => {
-  const f = fixture();
+test("authorization denial promptly releases signup listener/lock, does not exchange, and resumes the same unexchanged intent", { timeout: 30_000 }, async t => {
+  const callbackWindow = 300_000;
+  const f = fixture(t);
   const originalComplete = TokenClient.prototype.completeAuthorization; let exchanges = 0;
   t.mock.method(TokenClient.prototype, "completeAuthorization", function (this: TokenClient, ...args: Parameters<typeof originalComplete>) { exchanges++; return originalComplete.apply(this, args); });
   try {
     const deny = async (url: string) => {
       const action = new URL(url), target = new URL(action.searchParams.get("redirect_uri")!);
       target.search = new URLSearchParams({ error: "access_denied", state: action.searchParams.get("state")!, iss: EXPECTED_ISSUER, error_description: "synthetic-private-provider-text", error_uri: "https://issuer.invalid/private-provider-text" }).toString();
-      assert.equal(await callback(target.href), 200);
+      // A real callback just before expiry must settle on denial, not on the timer.
+      f.clock.advance(callbackWindow - 1);
+      const status = await callback(target.href);
+      f.clock.advance(1);
+      assert.equal(status, 200);
     };
-    await assert.rejects(signup(f.options, { ...f.deps, timeoutMs: 300_000, open: deny }), (e: unknown) => e instanceof SafeError && e.code === "AUTHORIZATION_DENIED" && e.message === "AUTHORIZATION_DENIED");
+    await assert.rejects(signup(f.options, { ...f.deps, timeoutMs: callbackWindow, open: deny }), (e: unknown) => e instanceof SafeError && e.code === "AUTHORIZATION_DENIED" && e.message === "AUTHORIZATION_DENIED");
     const draft = f.read<Draft>("onboarding.json")!, pending = f.read("oauth-pending.json");
     assert.ok(pending); assert.equal(f.read("oauth-exchange.json"), undefined); assert.equal(f.read("tokens.json"), undefined); assert.equal(f.read("config.json"), undefined);
     assert.equal(exchanges, 0); assert.equal(f.calls.filter(c => c.path === "/oauth/token").length, 0); assert.equal(f.calls.filter(c => c.path === "/api/card").length, 0);
@@ -484,17 +502,21 @@ test("authorization denial promptly releases signup listener/lock, does not exch
     await assert.rejects(callback(draft.redirectUri), /ECONNREFUSED/);
     const files = new PrivateFiles(f.root); const release = files.acquire(); release(); files.close();
     const firstUrl = (f.events[0] as { actionUrl: string }).actionUrl;
-    assert.equal(await signup({ profile: f.root, resume: true }, f.deps), "complete");
+    const resume = async (url: string) => {
+      await f.open(url);
+      f.clock.advance(f.deps.timeoutMs!);
+    };
+    assert.equal(await signup({ profile: f.root, resume: true }, { ...f.deps, open: resume }), "complete");
     assert.equal((f.events[1] as { actionUrl: string }).actionUrl, firstUrl, "denial leaves the unexchanged state/verifier reusable as before");
     assert.equal(f.calls.filter(c => c.path === "/oauth/register").length, 0); assert.equal(f.calls.filter(c => c.path === "/oauth/token").length, 1); assert.equal(exchanges, 1);
     assert.equal(f.read<Draft>("onboarding.json")!.oauthClientId, provisionedUid); assert.equal(f.read<Draft>("onboarding.json")!.redirectUri, draft.redirectUri);
-  } finally { t.mock.restoreAll(); f.cleanup(); }
+  } finally { f.cleanup(); }
 });
 
 const longOrganizations = ["a".repeat(101), "b".repeat(120), `${"c".repeat(120)}-10`];
 const invalidOrganizations = ["", "Team", "under_score", "-team", "team-", "team--other", "a/b", "a%2fb", "team\r\n", "team\n", "team\u2028", "../escape"];
 
-test("organization slug contract matches Rails lexical format without a length cap; owner/agent bounds remain", () => {
+test("organization slug contract matches Rails lexical format without a length cap; owner/agent bounds remain", t => {
   const base = { version: 3 as const, origin, issuer: EXPECTED_ISSUER, tokenEndpoint: issuerMetadata.token_endpoint, oauthClientId: "synthetic", auth: { kind: "client_credentials" as const, clientSecret: "synthetic-secret" }, owner: "owner", agent: "agent" };
   for (const organization of ["a", "team-2", ...longOrganizations]) {
     assert.equal(validOrganizationSlug(organization), true);
@@ -507,10 +529,10 @@ test("organization slug contract matches Rails lexical format without a length c
   for (const field of ["owner", "agent"]) assert.throws(() => validateConfig({ ...base, organization: longOrganizations[0], [field]: "x".repeat(101) }), /INVALID_EXPECTED_IDENTITY/);
 });
 
-test("long organization browser hints reach actual loopback, authenticated identity, final config and CLI doctor", async () => {
+test("long organization browser hints reach actual loopback, authenticated identity, final config and CLI doctor", async t => {
   const { main } = await import("../cli.ts");
   for (const organization of longOrganizations) {
-    const f = fixture(); f.state.admitted = false; f.state.members = [organization];
+    const f = fixture(t); f.state.admitted = false; f.state.members = [organization];
     const output: string[] = [], noSpawn = async () => { throw new Error("No process operations permitted"); };
     try {
       assert.equal(await main(["signup", "--origin", origin, "--agent", "my-agent", "--oauth-client-id", provisionedUid, "--profile", f.root, "--json"], noSpawn, line => output.push(line), f.deps), 0);
@@ -523,10 +545,10 @@ test("long organization browser hints reach actual loopback, authenticated ident
   }
 });
 
-test("long existing organization choices resume through CLI and revalidate a persisted identity without re-registration or PATCH replay", async () => {
+test("long existing organization choices resume through CLI and revalidate a persisted identity without re-registration or PATCH replay", async t => {
   const { main } = await import("../cli.ts");
   for (const organization of longOrganizations) {
-    const f = fixture(); f.state.members = ["first", organization];
+    const f = fixture(t); f.state.members = ["first", organization];
     const noSpawn = async () => { throw new Error("No process operations permitted"); };
     try {
       const callbacks: Promise<void>[] = [];
@@ -549,10 +571,10 @@ test("long existing organization choices resume through CLI and revalidate a per
   }
 });
 
-test("invalid organization slugs fail in options, 409 choices and authenticated identity", async () => {
+test("invalid organization slugs fail in options, 409 choices and authenticated identity", async t => {
   for (const organization of invalidOrganizations) {
     await assert.rejects(onboardingIdentity(origin, access, undefined, async () => response({ error: "organization_required", message: "Choose", organizations: [{ slug: organization, name: "Team" }] }, 409)), /INVALID_ONBOARDING_RESPONSE/);
-    const f = fixture();
+    const f = fixture(t);
     try {
       await assert.rejects(signup({ ...f.options, organization }, f.deps), /INVALID_ORGANIZATION/);
       assert.equal(f.calls.length, 0);
@@ -568,16 +590,18 @@ test("invalid organization slugs fail in options, 409 choices and authenticated 
   }
 });
 
-test("invalid loopback organization fields do not consume the pending callback; URL size bounds remain", async () => {
+test("invalid loopback organization fields do not consume the pending callback; URL size bounds remain", async t => {
+  const clock = callbackClock(t);
   const listener = new Loopback(); await listener.bind();
   try {
     const state = "s".repeat(43), wait = listener.wait("/setup-complete", state, 5000);
-    void wait.catch(() => {});
+    assert.deepEqual(clock.pending(), [5000]);
     const target = (organization: string) => `http://127.0.0.1:${listener.port}/setup-complete?${new URLSearchParams({ state, organization })}`;
     for (const organization of invalidOrganizations) assert.equal(await callback(target(organization)), 400);
     // The existing HTTP header bound may reject the request line before our URL bound.
     await assert.rejects(callback(target("x".repeat(8200))), /socket hang up/);
     assert.equal(await callback(target(longOrganizations[2])), 200);
     assert.equal((await wait).get("organization"), longOrganizations[2]);
+    assert.deepEqual(clock.pending(), []);
   } finally { await listener.close(); }
 });

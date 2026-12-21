@@ -12,8 +12,8 @@ export interface Identity { release_line: 3; network_agent: string; owner: strin
 // Older ledgers may hold executor-era phase strings; Mailbox.recover() treats them as uncertain.
 export type Phase = "queued" | "uncertain" | "handed-off";
 // Content is only needed until hand-off; afterwards the IDs remain as dedupe fences.
-export interface Batch { id: string; taskId: string; sessionId: string; messageIds: string[]; messages?: Message[]; artifacts?: ObjectValue[]; contextId?: string; caller: Json; phase: Phase }
+export interface Batch { id: string; taskId: string; sessionId: string; messageIds: string[]; messages?: Message[]; artifacts?: ObjectValue[]; contextId?: string; caller: Json; phase: Phase; queuedAt?: number }
 export interface Outgoing { messageId: string; network?: string; recipient: string; expectReply: boolean; taskId?: string; contextId?: string; parts?: ObjectValue[]; phase: "prepared" | "accepted" | "uncertain" | "refused"; resultType?: "task" | "message"; answer?: Json; answerKey?: string; offered?: boolean; delivered?: boolean; observedTerminal?: boolean; directResultUnavailable?: boolean; supersedesQuestions?: string[]; preparedAt?: number; absentAt?: number }
-export interface ReplyIntent { id: string; taskId: string; outcome: Outcome; phase: "prepared" | "accepted" | "uncertain" | "refused"; network?: string }
+export interface ReplyIntent { id: string; taskId: string; outcome: Outcome; idSent?: boolean; phase: "prepared" | "accepted" | "uncertain" | "refused" | "unknown"; network?: string; at?: string; settled_at?: string }
 export interface Ledger { version: 3; batches: Record<string, Batch>; outgoing: Record<string, Outgoing>; cursors: Record<string, string>; seenAnswers: Record<string, boolean>; retiredQuestions?: Record<string, boolean>; observations?: Record<string, number>; polls?: Record<string, { first: number; last: number }>; replies?: Record<string, ReplyIntent>; blockedInbox?: Record<string, { code: string }>; blockedAnswers?: Record<string, { code: string }> }
 export interface Outcome { state: string; parts?: ObjectValue[]; artifacts?: ObjectValue[] }

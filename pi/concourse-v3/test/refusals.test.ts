@@ -114,13 +114,33 @@ test("anything short of a complete error response stays uncertain; a lost respon
     const r = await f.cli(["send", "--recipient", "other/sender", "--input", f.input({ parts: [{ text: "x" }] })], body => { ids.push((body as unknown as { params: { message: { messageId: string } } }).params.message.messageId); return post(body); });
     assert.equal(r.posts, posts); assert.equal(new Set(ids).size, 1, "a resend keeps the same messageId");
     assert.equal(r.out.uncertain, true, JSON.stringify(r.out));
-    assert.match(r.out.error, /^SEND_UNCONFIRMED_OR_REFUSED messageId=/);
+    assert.equal(r.out.error, "SEND_UNCONFIRMED");
+    assert.equal(r.out.messageId, ids[0]);
   }
   assert.ok(Object.values(f.ledger().outgoing).every(o => o.phase === "uncertain"));
   // The server dedupes on messageId, so a resend that succeeds is ordinary acceptance.
   let attempts = 0;
   const r = await f.cli(["send", "--recipient", "other/sender", "--input", f.input({ parts: [{ text: "x" }] })], body => ++attempts === 1 ? new Response("upstream down", { status: 502 }) : response({ jsonrpc: "2.0", id: body.id, result: { task: task() } }));
   assert.equal(r.code, 0); assert.equal(r.posts, 2); assert.equal(f.ledger().outgoing[r.out.result.messageId].phase, "accepted");
+});
+
+test("a refusal on retry does not settle a send whose first response was lost", async t => {
+  const f = fixture(); t.after(f.cleanup);
+  f.server.current = { ...task(), status: { state: "TASK_STATE_COMPLETED" } };
+  const terminal = rpcError({ code: -32004, message: "Task is finished", data: errorInfo("TASK_TERMINAL", "concourse.krishnan.ca") });
+  for (const refuse of [() => response({}, 403), terminal]) {
+    const ids: string[] = [];
+    const r = await f.cli(["send", "--recipient", "other/sender", "--input", f.input({ parts: [{ text: "x" }], taskId: TASK })], body => {
+      ids.push((body as unknown as { params: { message: { messageId: string } } }).params.message.messageId);
+      if (ids.length === 1) throw new Error("first response lost");
+      return refuse(body);
+    });
+    assert.equal(r.code, 1); assert.equal(r.posts, 2);
+    assert.deepEqual(ids, [r.out.messageId, r.out.messageId]);
+    assert.deepEqual([r.out.error, r.out.uncertain], ["SEND_UNCONFIRMED", true]);
+    assert.equal(f.ledger().outgoing[r.out.messageId].phase, "uncertain");
+    assert.ok(!f.server.calls.some(c => c.url.includes("/api/tasks/")));
+  }
 });
 
 test("cancel and reply refusals are definite; reply to a finished task says so", async t => {
@@ -178,7 +198,7 @@ test("an absent receipt proves non-delivery only after the original request coul
   let receipt: Json = { operation: "delivery", state: "absent", accepted: false };
   const client = { send: async (): Promise<Json> => { sends++; throw new SafeError("TIMEOUT", true); }, get: async () => task(), network: async () => receipt };
   const outbox = new Outbox(journal, client, () => {}, () => now);
-  await assert.rejects(outbox.send("owner/peer", [{ text: "x" }]), /SEND_UNCONFIRMED_OR_REFUSED/);
+  await assert.rejects(outbox.send("owner/peer", [{ text: "x" }]), /SEND_UNCONFIRMED /);
   const id = Object.keys(journal.value.outgoing)[0];
   now += RECEIPT_SETTLE_MS - 1;
   await assert.rejects(outbox.reconcile(id), (e: unknown) => e instanceof SafeError && e.code === "SEND_RECEIPT_UNRESOLVED" && e.uncertain && /Check again in two minutes/.test(e.message));

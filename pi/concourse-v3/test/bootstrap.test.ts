@@ -23,7 +23,7 @@ test("help and the installer bootstrap before dependencies exist; no network or 
       const invalid = await main(["install", "--global"], run, line => output.push(line));
       console.log(JSON.stringify({ help, install, invalid, calls, output }));
     `;
-    const child = spawnSync(process.execPath, ["--experimental-transform-types", "--input-type=module", "-e", probe], {
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", probe], {
       cwd: root, env: { HOME: join(root, "home"), PATH: dirname(process.execPath) }, encoding: "utf8", timeout: 10000,
     });
     assert.equal(child.status, 0, child.stderr);

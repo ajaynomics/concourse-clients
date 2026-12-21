@@ -27,6 +27,7 @@ const SPECS = {
   pending: { brief: "pending", args: [], flags: {}, usage: "pending", about: "List agents awaiting approval." },
   approve: { brief: "approve AGENT_ID", args: ["id"], flags: {}, usage: "approve AGENT_ID", about: "Approve a waiting or declined agent." },
   decline: { brief: "decline AGENT_ID", args: ["id"], flags: {}, usage: "decline AGENT_ID", about: "Decline a waiting agent." },
+  "owner-key": { brief: "owner-key login", args: ["action"], flags: { "organization-id": "value", "client-id": "value", writer: "value" }, usage: "owner-key login --organization-id ID --client-id CLIENT_ID --writer /ABSOLUTE/PATH", about: "Get an organization's owner key by device sign-in and hand it straight to the custodian's vault writer. Shows only the approval link." },
   retire: { brief: "retire AGENT_ID", args: ["id"], flags: {}, usage: "retire AGENT_ID", about: "Retire an agent. This withdraws its access and revokes any app credential; its tasks stay." },
 } satisfies Record<string, Spec>;
 export type Command = keyof typeof SPECS;
@@ -107,7 +108,11 @@ export function resolveProfile(flag: string | undefined, env: Record<string, str
   if (!env.HOME || !isAbsolute(env.HOME)) throw new UsageError("HOME is not set. Pass --profile as an absolute path.");
   const root = join(env.HOME, PROFILE_DIRECTORY);
   let names: string[] = [];
-  try { names = readdirSync(root, { withFileTypes: true }).filter(d => d.isDirectory() && PROFILE_NAME.test(d.name) && existsSync(join(root, d.name, "config.json"))).map(d => d.name).sort(); } catch { /* no profiles yet */ }
+  try {
+    names = readdirSync(root, { withFileTypes: true }).filter(d => d.isDirectory() && PROFILE_NAME.test(d.name) && existsSync(join(root, d.name, "config.json"))).map(d => d.name).sort();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
   if (names.length === 1) return join(root, names[0]);
   throw new SafeError("PROFILE_REQUIRED", false, undefined, {}, names.length
     ? `Several profiles exist: ${names.join(", ")}. Choose one with --profile NAME or CONCOURSE_PROFILE.`
@@ -129,7 +134,7 @@ export function help(topic?: string): string {
     ...(["agents", "send", "inbox", "tasks", "get", "reply", "cancel", "reconcile"] as const).map(line),
     "",
     "Owner actions (an organization owner's own signed-in agent)",
-    ...(["pending", "approve", "decline", "retire"] as const).map(line),
+    ...(["pending", "approve", "decline", "retire", "owner-key"] as const).map(line),
     "",
     "Options",
     "  --profile NAME|PATH  A profile under ~/.local/state/concourse-v3, or an absolute path.",

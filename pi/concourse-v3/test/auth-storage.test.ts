@@ -101,7 +101,7 @@ test("one consumer uses kernel-owned lock, release never deletes replacement ino
 test("kernel releases a synthetic crashed consumer without stale lease/PID reuse recovery", async () => {
   const p = profile();
   const module = new URL("../src/storage.ts", import.meta.url).href;
-  const child = spawn(process.execPath, ["--experimental-transform-types", "--input-type=module", "-e", `import {PrivateFiles} from ${JSON.stringify(module)}; const files=new PrivateFiles(${JSON.stringify(p.root)}); files.acquire(); process.send('locked'); process.exit(7);`], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `import {PrivateFiles} from ${JSON.stringify(module)}; const files=new PrivateFiles(${JSON.stringify(p.root)}); files.acquire(); process.send('locked'); process.exit(7);`], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
   let diagnostic = ""; child.stderr?.on("data", bytes => { diagnostic += String(bytes); });
   try {
     const exit = once(child, "exit");

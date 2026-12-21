@@ -65,7 +65,7 @@ test("reply journals exact explicit outcome before PATCH; send/reply uncertainty
   await executeCommand(reply, async (url, init) => {
     if (init?.method === "PATCH") {
       const intents = Object.values(f.files.read<Ledger>("ledger.json")!.replies!); assert.equal(intents[0].phase, "prepared");
-      assert.deepEqual(JSON.parse(String(init.body)), { state: "TASK_STATE_COMPLETED", message: { parts: [{ data: { answer: true } }] } });
+      assert.deepEqual(JSON.parse(String(init.body)), { state: "TASK_STATE_COMPLETED", message: { messageId: intents[0].id, parts: [{ data: { answer: true } }] } });
     }
     return f.server.fetch(url, init);
   });

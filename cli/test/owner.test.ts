@@ -44,6 +44,23 @@ test("an unnamed agent's null address is a valid answer", async t => {
   assert.equal(approved.text, "Approved (unnamed agent) (id 13). Status: admitted.");
 });
 
+for (const action of ["approve", "decline", "retire"] as const) {
+  test(`${action} does not confirm a different agent or state, and does not retry`, async t => {
+    const f = setup(t), { method, path } = ownerRoute(action, "12");
+    const expected = action === "approve" ? "admitted" : "declined";
+    for (const response of [{ ...entry(expected), id: 13 }, entry("awaiting_approval")]) {
+      f.server.routes.set(`${method} /${path}`, () => json(response));
+      const result = await f.run([action, "12", "--json"]);
+      assert.equal(result.code, 1);
+      assert.equal(result.last().phase, "blocked");
+      assert.equal(result.last().error, "INVALID_OWNER_RESPONSE");
+      assert.equal(result.last().uncertain, true);
+      assert.match(result.last().recovery, /Do not repeat/);
+    }
+    assert.deepEqual(f.server.paths(), ["GET /api/identity", `${method} /${path}`, "GET /api/identity", `${method} /${path}`]);
+  });
+}
+
 test("documented refusals map to plain, stable errors", async t => {
   const f = setup(t);
   const cases = [

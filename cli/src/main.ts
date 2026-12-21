@@ -11,6 +11,7 @@ import { deliverCallback } from "../../pi/concourse-v3/src/callback.ts";
 import { object, terminal, type Task } from "../../pi/concourse-v3/src/types.ts";
 import { help, listState, parse, resolveProfile, STATES, taskState, UsageError, type Parsed } from "./args.ts";
 import { ownerAction } from "./owner.ts";
+import { ownerKeyLogin, spawnWriter, type Writer } from "./owner-key.ts";
 import * as show from "./render.ts";
 
 export const PACKAGE = "concourse-cli";
@@ -27,6 +28,7 @@ export interface Io {
   signal?: AbortSignal;
   setupTimeoutMs?: number;
   platform?: string;
+  writer?: Writer;
 }
 const STDIN_LIMIT = 256 * 1024;
 export function processIo(): Io {
@@ -45,17 +47,29 @@ export function processIo(): Io {
     },
   };
 }
-export function version(): string {
-  for (let dir = dirname(fileURLToPath(import.meta.url)); ; dir = dirname(dir)) {
-    try { const p = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")); if (p.name === PACKAGE && typeof p.version === "string") return p.version; } catch { /* keep looking */ }
+export function version(startDir = dirname(fileURLToPath(import.meta.url))): string {
+  for (let dir = startDir; ; dir = dirname(dir)) {
+    try {
+      const p = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+      if (p.name === PACKAGE && typeof p.version === "string") return p.version;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
+    }
     if (dirname(dir) === dir) return "unknown";
   }
 }
-export async function openBrowser(url: string): Promise<void> {
+export async function openBrowser(url: string, warn: (line: string) => void = console.error): Promise<void> {
   // Only validated HTTPS action URLs reach this spawn; never through a shell.
   if (new URL(url).protocol !== "https:") throw new SafeError("BROWSER_URL_REFUSED");
   const child = spawn("xdg-open", [url], { stdio: "ignore", shell: false });
-  await new Promise<void>(resolve => { child.once("error", () => resolve()); child.once("spawn", () => { child.unref(); resolve(); }); });
+  await new Promise<void>(resolve => {
+    child.once("error", (err: NodeJS.ErrnoException) => {
+      const code = err?.code ? ` (${err.code})` : "";
+      warn(`Warning: could not open browser via xdg-open${code}; open the printed URL manually.`);
+      resolve();
+    });
+    child.once("spawn", () => { child.unref(); resolve(); });
+  });
 }
 // Shared onboarding text names the repository launcher; this package installs `concourse`.
 const cliText = (text: string) => text.replaceAll("script/concourse-v3", "concourse");
@@ -101,6 +115,18 @@ async function run(p: Parsed, io: Io): Promise<number> {
       return done(result, show.agentList(result));
     }
     case "send": return send(p, io, fetchImpl, profile);
+    case "owner-key": {
+      const organization = text("organization-id"), clientId = text("client-id"), writer = text("writer");
+      if (a.action !== "login") throw new UsageError("Usage: concourse owner-key login --organization-id ID --client-id CLIENT_ID --writer /ABSOLUTE/PATH");
+      if (!organization || !/^[1-9][0-9]{0,8}$/.test(organization)) throw new UsageError("--organization-id is the organization's number, such as 6.");
+      if (!clientId || !/^[A-Za-z0-9._~-]{1,255}$/.test(clientId)) throw new UsageError("--client-id is the owner-key client's public id from the sign-in issuer.");
+      if (!writer || !writer.startsWith("/")) throw new UsageError("--writer is the absolute path of the custodian's vault writer.");
+      const result = await ownerKeyLogin(Number(organization), clientId, writer, { fetchImpl, writer: io.writer ?? spawnWriter,
+        approve: url => say({ phase: "approve", url }, `Approve the owner key in a browser signed in as the organization's owner:\n${show.clean(url)}`),
+        sleep: io.sleep ?? ((ms, signal) => delay(ms, undefined, { signal })), now: io.now ?? Date.now, signal: io.signal ?? new AbortController().signal });
+      say({ phase: "complete", command: "owner-key", ...result }, `Owner key stored: vault entry ${result.id}.`);
+      return EXIT.ok;
+    }
     case "inbox": {
       const result = await runAction("inbox", profile(), pageToken(f), undefined, fetchImpl);
       return done(result, show.taskList(result, "Your inbox is empty."));
@@ -224,7 +250,7 @@ async function setup(p: Parsed, io: Io, fetchImpl: Fetch): Promise<number> {
   const controller = new AbortController(), cancel = () => controller.abort();
   process.once("SIGINT", cancel); process.once("SIGTERM", cancel);
   const deps: SetupDependencies = {
-    fetchImpl, open: io.open ?? openBrowser,
+    fetchImpl, open: io.open ?? (url => openBrowser(url, io.err)),
     signal: io.signal ? AbortSignal.any([io.signal, controller.signal]) : controller.signal,
     ...(io.setupTimeoutMs ? { timeoutMs: io.setupTimeoutMs } : {}),
     emit: (e: SetupEvent) => io.out(p.json ? JSON.stringify("instructions" in e ? { ...e, instructions: cliText(e.instructions) } : e) : event(e)),

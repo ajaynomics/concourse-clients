@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { main } from "../cli.ts";
 import { TokenClient, type AuthConfig, type Config } from "../src/auth.ts";
 import { SafeError, type Fetch } from "../src/http.ts";
-import { fingerprint, newExchange, parseExchange, refreshBinding, validBearer, type RefreshCommit, type RefreshExchange } from "../src/refresh.ts";
+import { Health, type HealthSnapshot } from "../src/health.ts";
+import { MAX_DISPATCHES, fingerprint, newExchange, parseExchange, refreshBinding, validBearer, validRefresh, type RefreshCommit, type RefreshExchange } from "../src/refresh.ts";
 import { config, deferred, identity, profile, response } from "./helpers.ts";
 
 const canonical: Config = { ...config, origin: "https://concourse.krishnan.ca", issuer: "https://app.krishnan.ca", tokenEndpoint: "https://app.krishnan.ca/oauth/token", authorizationEndpoint: "https://app.krishnan.ca/oauth/authorize", auth: { kind: "oauth", redirectUri: "http://127.0.0.1:4555/callback" } };
@@ -35,9 +37,9 @@ function conflict(form: URLSearchParams): Response {
 type Stored = ReturnType<typeof old> & { refreshCommit?: RefreshCommit };
 function fixture(c: AuthConfig = canonical) {
   const p = profile();
-  p.files.acquire();
-  const state = { wall: 1_000_000, alive: true };
-  const forms: URLSearchParams[] = [], waits: number[] = []; let reads = 0, identities = 0;
+  const release = p.files.acquire();
+  const state = { wall: 1_000_000, alive: true, recovering: false };
+  const forms: URLSearchParams[] = [], waits: number[] = [], bearers: (string | null)[] = []; let reads = 0, identities = 0;
   const hooks = {
     discover: async (): Promise<Response> => response(metadata()),
     post: async (form: URLSearchParams): Promise<Response> => response(issued(form)),
@@ -61,16 +63,23 @@ function fixture(c: AuthConfig = canonical) {
         const j = journal();
         assert.equal(f.get("grant_type"), "refresh_token");
         assert.equal(j.id, marker(f)); assert.equal(j.dispatches, dispatch(f)); assert.equal(j.ownerEpoch, p.files.consumerEpoch());
-        assert.equal(j.phase, "dispatch-uncertain", "reservation must precede POST");
+        assert.ok(state.recovering ? ["locked", "processing"].includes(j.phase) : j.phase === "dispatch-uncertain", "reservation must precede POST");
       } else assert.equal(headers(f).get("Concourse-Refresh-Dispatch"), null);
       return hooks.post(f);
     }
     assert.equal(u, `${c.origin}/api/identity`, "all calls must use the synthetic routes");
-    identities++; assert.equal(new Headers(init?.headers).get("authorization"), "Bearer new.access");
+    identities++; const bearer = new Headers(init?.headers).get("authorization"); bearers.push(bearer);
     const code = p.files.read<{ phase: string }>("oauth-code-exchange.json");
-    if (code) assert.ok(["dispatch-uncertain", "committing"].includes(code.phase));
-    else assert.equal(journal().phase, "processing");
-    assert.equal(p.files.read<Stored>("tokens.json")!.access, "old.access", "identity must precede credential commit");
+    if (code) { assert.ok(["dispatch-uncertain", "committing"].includes(code.phase)); assert.equal(bearer, "Bearer new.access"); }
+    else {
+      const saved = journal();
+      assert.ok(["received", "committing"].includes(saved.phase));
+      assert.equal(bearer, `Bearer ${saved.response?.access}`, "save the candidate before its first use");
+      assert.ok(validRefresh(saved.response?.refresh));
+    }
+    // The one exception: a successor whose access token died before its check is saved unchecked.
+    const t = p.files.read<Stored>("tokens.json")!;
+    assert.ok(t.access === "old.access" || (t.refresh === "successor.refresh" && t.expires <= state.wall), "identity must precede credential commit");
     return hooks.identity();
   };
   let transportAssertion: Error | undefined;
@@ -85,7 +94,7 @@ function fixture(c: AuthConfig = canonical) {
   p.files.write("tokens.json", old(c as Config));
   // Transport wrappers must not disguise a failed fixture assertion as expected loss.
   const cleanup = () => { p.cleanup(); if (transportAssertion) throw transportAssertion; };
-  return { ...p, cleanup, state, forms, waits, hooks, transport: checkedTransport, client, journal, eligible, reads: () => reads, identities: () => identities };
+  return { ...p, cleanup, release, state, forms, waits, bearers, hooks, transport: checkedTransport, client, journal, eligible, reads: () => reads, identities: () => identities };
 }
 type Fixture = ReturnType<typeof fixture>;
 async function signInFresh(f: Fixture) {
@@ -95,6 +104,32 @@ async function signInFresh(f: Fixture) {
   await client.completeAuthorization({ code: "fresh.code", state: new URL(url).searchParams.get("state")!, iss: canonical.issuer });
   assert.equal(f.files.read("oauth-exchange.json"), false);
   assert.equal(f.files.read("oauth-code-exchange.json"), false);
+}
+
+for (const [step, code] of [["parse", "INVALID_JSON"], ["token", "INVALID_TOKEN_RESPONSE"], ["receipt", "INVALID_REFRESH_EXCHANGE_RESPONSE"], ["identity", "V3_IDENTITY_REFUSED"], ["save", "LOCAL_OPERATION_FAILED"]] as const) {
+  test(`retains the first ${step} failure without exposing the response`, async () => {
+    const f = fixture(), h = new Health(f.files, canonical, "synthetic-session", () => {}, () => f.state.wall);
+    try {
+      if (step === "parse") f.hooks.post = async () => new Response("PRIVATE malformed body");
+      if (step === "token") f.hooks.post = async () => response({ access_token: "PRIVATE invalid token" });
+      if (step === "receipt") f.hooks.post = async () => response(issued("PRIVATE wrong receipt"));
+      if (step === "identity") f.hooks.identity = async () => response({ ...identity, handle: "PRIVATE wrong agent" });
+      if (step === "save") {
+        const write = f.files.write.bind(f.files);
+        f.files.write = (name, value) => { if (name === "tokens.json") throw new Error("PRIVATE disk error"); write(name, value); };
+      }
+      await assert.rejects(f.client().token(), (error: unknown) => { h.failure("identity", error); return true; });
+      f.state.wall++;
+      h.failure("identity", new SafeError("OAUTH_EXCHANGE_UNCERTAIN"));
+      const disk = f.files.read<HealthSnapshot>("health.json")!;
+      assert.deepEqual(disk.identity.oauthResponseFailure, { step, code });
+      assert.equal(disk.identity.firstFailureCode, code);
+      assert.equal(disk.identity.code, "OAUTH_EXCHANGE_UNCERTAIN");
+      assert.doesNotMatch(JSON.stringify(disk), /PRIVATE|new\.access|parent\.refresh|successor\.refresh/);
+      assert.equal(f.forms.length, 1);
+      h.success("identity"); assert.equal(h.snapshot.identity.oauthResponseFailure, undefined);
+    } finally { f.cleanup(); }
+  });
 }
 
 for (const lost of ["before issuance", "after issuance"]) test(`lost response ${lost}: the next call resumes the same marker and recovers`, async () => {
@@ -152,16 +187,44 @@ test("long laptop sleep: the much later retry needs no client clock; the issuer 
   }
 });
 
-for (const status of [408, 429, 500, 502, 503]) test(`HTTP ${status} is an explicit refusal: no automatic retry`, async () => {
+for (const status of [408, 429, 500, 502, 503, 504]) test(`marked HTTP ${status} leaves exchange retry-eligible with old token and resumes on next lap`, async () => {
   const f = fixture();
   try {
-    f.hooks.post = async () => new Response("untrusted error", { status, headers: { "retry-after": "1" } });
-    await assert.rejects(f.client().token(), (e: unknown) => e instanceof SafeError && e.code === `HTTP_REFUSED_${status}` && e.status === status);
+    let fail = true;
+    f.hooks.post = async form => fail ? new Response("untrusted error", { status, headers: { "retry-after": "1" } }) : response(issued(form));
+    await assert.rejects(f.client().token(), (e: unknown) => e instanceof SafeError && e.code === `HTTP_REFUSED_${status}` && e.status === status && !e.uncertain);
+    assert.equal(f.journal().phase, "retry-eligible");
+    assert.equal(f.journal().dispatches, 1);
+    assert.equal(f.client().exchangeState(), "resumable");
+    assert.deepEqual(f.files.read("tokens.json"), old());
+    assert.equal(f.forms.length, 1); assert.equal(f.reads(), 1); assert.deepEqual(f.waits, []);
+    fail = false;
+    assert.equal(await f.client().token(), "new.access");
+    assert.equal(f.forms.length, 2);
+    assert.equal(marker(f.forms[1]), marker(f.forms[0]));
+    assert.equal(dispatch(f.forms[1]), 2);
+    assert.equal(f.files.read("oauth-exchange.json"), false);
+    assert.equal(f.client().exchangeState(), "clear");
+  } finally { f.cleanup(); }
+});
+
+test("eight marked transient POST failures exhaust the dispatch budget and lock the exchange", async () => {
+  const f = fixture();
+  try {
+    f.hooks.post = async () => new Response("unavailable", { status: 503 });
+    for (let i = 1; i < MAX_DISPATCHES; i++) {
+      await assert.rejects(f.client().token(), (e: unknown) => e instanceof SafeError && e.code === "HTTP_REFUSED_503" && !e.uncertain);
+      assert.equal(f.journal().phase, "retry-eligible");
+      assert.equal(f.journal().dispatches, i);
+      assert.equal(f.client().exchangeState(), "resumable");
+    }
+    await assert.rejects(f.client().token(), (e: unknown) => e instanceof SafeError && e.code === "OAUTH_EXCHANGE_UNCERTAIN" && e.uncertain && e.status === 503);
     assert.equal(f.journal().phase, "locked");
+    assert.equal(f.journal().dispatches, MAX_DISPATCHES);
     assert.equal(f.client().exchangeState(), "fenced");
     assert.deepEqual(f.files.read("tokens.json"), old());
     await assert.rejects(f.client().token(), /OAUTH_EXCHANGE_UNCERTAIN/);
-    assert.equal(f.forms.length, 1); assert.equal(f.reads(), 1); assert.deepEqual(f.waits, []);
+    assert.equal(f.forms.length, MAX_DISPATCHES);
   } finally { f.cleanup(); }
 });
 
@@ -177,7 +240,7 @@ for (const status of [400, 401, 403]) test(`HTTP ${status} is a certain refusal:
   } finally { f.cleanup(); }
 });
 
-for (const fail of [async () => response({}, 422), async () => response({}, 302)]) test("422 and redirects lock the exchange", async () => {
+for (const fail of [async () => response({}, 422)]) test("a 422 refusal still locks the exchange", async () => {
   const f = fixture();
   try {
     f.hooks.post = fail;
@@ -243,7 +306,7 @@ const unsupported: [string, () => unknown][] = [
   ["extra property", () => ({ ...metadata(), concourse_refresh_idempotency: { ...capability(), unknown: true } })],
   ...Object.keys(capability()).map((key): [string, () => unknown] => [`missing ${key}`, () => { const v: Record<string, unknown> = capability(); delete v[key]; return { ...metadata(), concourse_refresh_idempotency: v }; }]),
   ...Object.keys(capability()).map((key): [string, () => unknown] => [`wrong ${key}`, () => ({ ...metadata(), concourse_refresh_idempotency: { ...capability(), [key]: key === "resources" ? [canonical.origin, "https://wrong.invalid/mcp"] : "wrong" } })]),
-  ["extra resource", () => ({ ...metadata(), concourse_refresh_idempotency: { ...capability(), resources: [...capability().resources, "https://other.invalid"] } })],
+  ["one of ours missing beside another host's", () => ({ ...metadata(), concourse_refresh_idempotency: { ...capability(), resources: [canonical.origin, "https://other.invalid"] } })],
   ["duplicate resource", () => ({ ...metadata(), concourse_refresh_idempotency: { ...capability(), resources: [canonical.origin, canonical.origin] } })],
 ];
 for (const [name, value] of unsupported) test(`capability ${name}: NEW refresh has only one unmarked try; saved exchange never falls back`, async () => {
@@ -277,7 +340,7 @@ test("v2-only metadata still refreshes successfully, unmarked", async () => {
   } finally { f.cleanup(); }
 });
 
-for (const discover of [async () => { throw new Error("offline"); }, async () => response({}, 503), async () => new Response("bad JSON")]) test("metadata read failure downgrades only NEW refresh to one unmarked try, never a resumed journal", async () => {
+for (const discover of [async () => response({}), async () => response({}, 404), async () => response({}, 410)]) test("200-without-capability and 404/410 discovery downgrade only NEW refresh to one unmarked try, never a resumed journal", async () => {
   for (const restart of [false, true]) {
     const f = fixture();
     try {
@@ -289,6 +352,221 @@ for (const discover of [async () => { throw new Error("offline"); }, async () =>
       else { assert.equal(f.files.read("oauth-exchange.json"), true); await assert.rejects(f.client().token(), /OAUTH_EXCHANGE_UNCERTAIN/); assert.equal(f.forms.length, 1); }
     } finally { f.cleanup(); }
   }
+});
+
+for (const status of [408, 429, 500, 502, 503, 504]) test(`discovery HTTP ${status} keeps the token unfenced for the next normal lap with zero POSTs`, async () => {
+  for (const restart of [false, true]) {
+    const f = fixture();
+    try {
+      const saved = restart ? f.eligible() : undefined;
+      if (saved) f.files.write("oauth-exchange.json", saved);
+      let down = true;
+      f.hooks.discover = async () => down ? new Response("unavailable", { status }) : response(metadata());
+      f.hooks.post = async form => {
+        assert.ok(!down, "discovery transient refusal must send zero token POSTs");
+        return response(issued(form));
+      };
+      await assert.rejects(
+        f.client().token(),
+        (e: unknown) => e instanceof SafeError && e.code === `HTTP_REFUSED_${status}` && e.status === status && !e.uncertain,
+      );
+      assert.equal(f.forms.length, 0);
+      assert.deepEqual(f.waits, []);
+      assert.deepEqual(f.files.read("oauth-exchange.json"), saved);
+      assert.equal(f.client().exchangeState(), restart ? "resumable" : "clear");
+      down = false;
+      assert.equal(await f.client().token(), "new.access");
+      assert.equal(f.forms.length, 1);
+      assert.equal(f.client().exchangeState(), "clear");
+    } finally { f.cleanup(); }
+  }
+});
+
+// A network outage takes discovery and the token endpoint down together.
+function outage(f: Fixture, until: number) {
+  let down = true;
+  f.hooks.pause = async milliseconds => { assert.ok(milliseconds >= 1000); f.waits.push(milliseconds); if (f.waits.length === until) down = false; };
+  f.hooks.discover = async () => { if (down) throw new TypeError("synthetic DNS failure"); return response(metadata()); };
+  f.hooks.post = async form => { if (down) throw new TypeError("synthetic DNS failure"); return response(issued(form)); };
+  return { restore: () => { down = false; } };
+}
+
+test("a network loss before the issuer answers retries discovery with backoff, then refreshes marked without sign-in", async () => {
+  const f = fixture();
+  try {
+    outage(f, 2);
+    assert.equal(await f.client().token(), "new.access");
+    assert.deepEqual(f.waits, [1000, 2000]); assert.equal(f.reads(), 3);
+    assert.equal(f.forms.length, 1); assert.ok(marker(f.forms[0]), "an unreachable issuer never downgrades the refresh to an unmarked try");
+    assert.equal(f.files.read("oauth-exchange.json"), false); assert.equal(f.client().exchangeState(), "clear");
+  } finally { f.cleanup(); }
+});
+
+for (const resumed of [false, true]) test(`an outage longer than the backoff sends nothing, fences nothing, and the ${resumed ? "resumed" : "new"} refresh continues afterwards`, async () => {
+  const f = fixture();
+  try {
+    const network = outage(f, Infinity);
+    if (resumed) f.files.write("oauth-exchange.json", f.eligible());
+    const before = f.files.read<RefreshExchange>("oauth-exchange.json");
+    await assert.rejects(f.client().token(), (e: unknown) => e instanceof SafeError && e.code === "TRANSPORT_FAILED" && e.uncertain === false && e.status === undefined);
+    assert.deepEqual(f.waits, [1000, 2000, 4000, 8000, 16000]); assert.equal(f.reads(), 6); assert.equal(f.forms.length, 0);
+    assert.deepEqual(f.files.read("oauth-exchange.json"), before, "no dispatch was reserved");
+    assert.equal(f.client().exchangeState(), resumed ? "resumable" : "clear");
+    assert.deepEqual(f.files.read("tokens.json"), old());
+    network.restore();
+    assert.equal(await f.client().token(), "new.access");
+    assert.equal(f.forms.length, 1);
+    if (resumed) { assert.equal(marker(f.forms[0]), before!.id); assert.equal(dispatch(f.forms[0]), 2); }
+    assert.equal(f.files.read("oauth-exchange.json"), false);
+  } finally { f.cleanup(); }
+});
+
+test("after a network blip, a real invalid_grant refusal still requires sign-in and is never retried", async () => {
+  const f = fixture();
+  try {
+    outage(f, 1);
+    f.hooks.post = async () => response({ error: "invalid_grant" }, 400);
+    await assert.rejects(f.client().token(), /OPERATOR_OAUTH_REQUIRED/);
+    assert.deepEqual(f.waits, [1000]); assert.equal(f.reads(), 2); assert.equal(f.forms.length, 1); assert.ok(marker(f.forms[0]));
+    assert.equal(f.journal().phase, "refused"); assert.equal(f.client().exchangeState(), "refused");
+    assert.deepEqual(f.files.read("tokens.json"), old());
+    await assert.rejects(f.client().token(), /OPERATOR_OAUTH_REQUIRED/); assert.equal(f.forms.length, 1);
+    await signInFresh(f); assert.equal(f.forms.length, 2);
+  } finally { f.cleanup(); }
+});
+
+test("edge 5xx and redirects on a marked refresh resume the same exchange until the issuer answers", async () => {
+  const f = fixture();
+  try {
+    const failures = [530, 520, 521, 522, 524, 307];
+    f.hooks.post = async form => {
+      const status = failures[dispatch(form) - 1];
+      return status ? new Response("edge page", { status, headers: status === 307 ? { location: "https://edge.example.test/" } : {} }) : response(issued(form));
+    };
+    for (const [i, status] of failures.entries()) {
+      await assert.rejects(f.client().token(), (e: unknown) => e instanceof SafeError && !e.uncertain && e.code !== "OAUTH_EXCHANGE_UNCERTAIN", `${status}`);
+      assert.equal(f.journal().phase, "retry-eligible", `${status}`); assert.equal(f.journal().dispatches, i + 1);
+      assert.deepEqual(f.files.read("tokens.json"), old());
+    }
+    assert.equal(await f.client().token(), "new.access");
+    assert.deepEqual(f.forms.map(dispatch), [1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(new Set(f.forms.map(marker)).size, 1, "every dispatch carries the same Idempotency-Key");
+    assert.equal(f.files.read<Stored>("tokens.json")!.refresh, "successor.refresh");
+  } finally { f.cleanup(); }
+});
+
+test("a non-JSON metadata page from the pinned issuer keeps the token and never downgrades to an unmarked refresh", async () => {
+  const f = fixture();
+  try {
+    f.hooks.discover = async () => new Response("<html>edge</html>", { status: 200, headers: { "content-type": "text/html" } });
+    await assert.rejects(f.client().token(), (e: unknown) => e instanceof SafeError && !e.uncertain);
+    assert.equal(f.forms.length, 0); assert.equal(f.files.read("oauth-exchange.json"), undefined);
+    assert.equal(f.client().exchangeState(), "clear"); assert.deepEqual(f.files.read("tokens.json"), old());
+    f.hooks.discover = async () => response(metadata());
+    assert.equal(await f.client().token(), "new.access");
+    assert.equal(f.forms.length, 1); assert.ok(marker(f.forms[0]));
+  } finally { f.cleanup(); }
+});
+
+test("explicit recovery resumes a locked exchange on the same key and accepts a first issue", async () => {
+  const f = fixture();
+  try {
+    f.hooks.post = async () => response({}, 422);
+    await assert.rejects(f.client().token(), /HTTP_REFUSED_422/);
+    const locked = f.journal(); assert.equal(locked.phase, "locked");
+    await assert.rejects(f.client().token(), /OAUTH_EXCHANGE_UNCERTAIN/); assert.equal(f.forms.length, 1);
+    f.state.recovering = true;
+    f.hooks.post = async form => { assert.equal(marker(form), locked.id); assert.equal(dispatch(form), 2); return response(issued(form, 2, 1)); };
+    assert.equal(await f.client().token({ recoverProcessing: true }), "new.access");
+    assert.equal(f.forms.length, 2); assert.equal(f.files.read<Stored>("tokens.json")!.refresh, "successor.refresh");
+    assert.equal(f.files.read("oauth-exchange.json"), false);
+  } finally { f.cleanup(); }
+});
+
+test("stale sign-in markers do not block explicit recovery, which clears them once the successor is saved", async () => {
+  const f = fixture();
+  try {
+    f.files.write("oauth-exchange.json", { ...f.eligible(), phase: "locked" });
+    f.files.write("oauth-pending.json", { fresh: true, expires: f.state.wall - 1 });
+    f.files.write("oauth-code-exchange.json", { version: 1, id: "00000000-0000-4000-8000-000000000001", ownerEpoch: "00000000-0000-4000-8000-000000000002", bindingFingerprint: "0".repeat(64), fenceFingerprint: "0".repeat(64), phase: "dispatch-uncertain" });
+    f.state.recovering = true;
+    assert.equal(await f.client().token({ recoverProcessing: true }), "new.access");
+    assert.equal(f.forms.length, 1); assert.equal(dispatch(f.forms[0]), 2);
+    assert.equal(f.files.read("oauth-code-exchange.json"), false); assert.equal(f.files.read("oauth-pending.json"), null);
+    assert.equal(f.client().exchangeState(), "clear");
+  } finally { f.cleanup(); }
+});
+
+test("a processing exchange stays a reissue across recoveries: two first issues are both refused", async () => {
+  const f = fixture();
+  try {
+    f.files.write("oauth-exchange.json", { ...f.eligible(), phase: "processing" });
+    f.state.recovering = true;
+    f.hooks.post = async form => response(issued(form, dispatch(form), 1));
+    for (const ordinal of [2, 3]) {
+      await assert.rejects(f.client().token({ recoverProcessing: true }), /INVALID_REFRESH_EXCHANGE_RESPONSE/);
+      assert.equal(f.journal().dispatches, ordinal);
+    }
+    assert.equal(f.forms.length, 2); assert.equal(f.identities(), 0);
+    assert.deepEqual(f.files.read("tokens.json"), old());
+  } finally { f.cleanup(); }
+});
+
+test("a locked exchange the issuer answers during recovery becomes processing, so later recoveries need a reissue", async () => {
+  const f = fixture();
+  try {
+    f.files.write("oauth-exchange.json", { ...f.eligible(), phase: "locked" });
+    f.state.recovering = true; f.hooks.post = async form => response(issued(form, 2, 1));
+    f.hooks.identity = async () => response({ ...identity, handle: "wrong" });
+    await assert.rejects(f.client().token({ recoverProcessing: true }), /V3_IDENTITY_REFUSED/);
+    assert.equal(f.journal().phase, "processing"); assert.equal(f.journal().dispatches, 2);
+  } finally { f.cleanup(); }
+});
+
+test("recover-refresh refuses a bare unkeyed fence with one plain line: no request, nothing changed", async () => {
+  const f = fixture(), out: string[] = [], calls: string[] = [];
+  try {
+    f.files.write("config.json", canonical); f.files.write("oauth-exchange.json", true);
+    f.release();
+    const fetchImpl: Fetch = async url => { calls.push(new URL(String(url)).pathname); return response({}); };
+    const run = async () => assert.fail("no subprocess expected");
+    const open = async () => assert.fail("no browser expected");
+    assert.equal(await main(["recover-refresh", "--profile", f.root], run, line => { out.push(line); }, { fetchImpl, open }), 1);
+    assert.deepEqual(out, ["OAUTH_PROCESSING_RECOVERY_REFUSED\nThis profile's last token refresh went without a replay key, so recover-refresh has nothing to resume. It needs a new sign-in: script/concourse-v3 login --profile <this-profile-directory>"]);
+    assert.deepEqual(calls, []);
+    f.files.acquire();
+    assert.equal(f.files.read("oauth-exchange.json"), true); assert.deepEqual(f.files.read("tokens.json"), old());
+  } finally { f.cleanup(); }
+});
+
+test("a locked exchange that gets no answer during recovery stays locked, so a later recovery may accept a first issue", async () => {
+  const f = fixture();
+  try {
+    f.files.write("oauth-exchange.json", { ...f.eligible(), phase: "locked" });
+    f.state.recovering = true; f.hooks.post = async () => { throw new TypeError("synthetic lost response"); };
+    await assert.rejects(f.client().token({ recoverProcessing: true }), /OAUTH_EXCHANGE_UNCERTAIN/);
+    assert.equal(f.journal().phase, "locked"); assert.equal(f.journal().dispatches, 2);
+  } finally { f.cleanup(); }
+});
+
+test("explicit recovery refuses a locked exchange that has spent its dispatches", async () => {
+  const f = fixture();
+  try {
+    f.files.write("oauth-exchange.json", { ...f.eligible(), phase: "locked", dispatches: MAX_DISPATCHES });
+    await assert.rejects(f.client().token({ recoverProcessing: true }), /OAUTH_PROCESSING_RECOVERY_REFUSED/);
+    assert.equal(f.forms.length, 0); assert.deepEqual(f.files.read("tokens.json"), old());
+  } finally { f.cleanup(); }
+});
+
+test("a lifecycle change during discovery backoff stops before any dispatch", async () => {
+  const f = fixture();
+  try {
+    outage(f, Infinity);
+    f.hooks.pause = async () => { f.state.alive = false; };
+    const before = f.files.read("oauth-exchange.json");
+    await assert.rejects(f.client().token(), /SESSION_REPLACED/);
+    assert.equal(f.reads(), 1); assert.equal(f.forms.length, 0); assert.deepEqual(f.files.read("oauth-exchange.json"), before);
+  } finally { f.cleanup(); }
 });
 
 test("capability removed before resume stays fenced instead of downgrading its marked exchange", async () => {
@@ -319,12 +597,275 @@ test("AuthConfig-only onboarding stays legacy without metadata reads or retry", 
   } finally { f.cleanup(); }
 });
 
-for (const fail of [async () => new Response("bad JSON"), async () => response({}), async (form: URLSearchParams) => response({ ...issued(form), refresh_token: "bad\nnewline" }), async (form: URLSearchParams) => response({ ...issued(form), refresh_token: "x".repeat(16_385) })]) test("a returned but unusable 2xx body stays processing and never retries", async () => {
+for (const fail of [async () => new Response("bad JSON"), async () => response({}), async (form: URLSearchParams) => response({ ...issued(form), refresh_token: "bad\nnewline" }), async (form: URLSearchParams) => response({ ...issued(form), refresh_token: "x".repeat(16_385) })]) test("a returned but unusable 2xx body resumes the same exchange without sign-in", async () => {
   const f = fixture();
   try {
-    f.hooks.post = fail; await assert.rejects(f.client().token()); assert.equal(f.forms.length, 1);
-    assert.equal(f.journal().phase, "processing");
-    await assert.rejects(f.client().token(), /OAUTH_EXCHANGE_UNCERTAIN/); assert.equal(f.forms.length, 1);
+    f.hooks.post = fail; await assert.rejects(f.client().token(), (e: unknown) => e instanceof SafeError && e.code !== "OAUTH_EXCHANGE_UNCERTAIN"); assert.equal(f.forms.length, 1);
+    assert.equal(f.journal().phase, "retry-eligible"); assert.equal(f.client().exchangeState(), "resumable");
+    f.hooks.post = async form => response(issued(form, 2, 2));
+    assert.equal(await f.client().token(), "new.access");
+    assert.equal(marker(f.forms[1]), marker(f.forms[0])); assert.equal(dispatch(f.forms[1]), 2);
+    assert.equal(f.files.read("oauth-exchange.json"), false);
+  } finally { f.cleanup(); }
+});
+
+test("restart verifies the saved successor without replaying an interrupted refresh", async () => {
+  const f = fixture();
+  try {
+    f.hooks.identity = async () => {
+      f.release();
+      return response(identity);
+    };
+    await assert.rejects(f.client().token(), /OAUTH_RESPONSE_SUPERSEDED/);
+    assert.deepEqual(f.files.read("tokens.json"), old(), "unverified tokens are not active");
+    assert.equal(f.forms.length, 1);
+    assert.equal(f.journal().phase, "received");
+    f.files.acquire();
+    await assert.rejects(f.client().token({ recoverProcessing: true }), /OAUTH_PROCESSING_RECOVERY_REFUSED/);
+    f.hooks.identity = async () => response(identity);
+    assert.equal(await f.client().token(), "new.access");
+    assert.equal(f.forms.length, 1, "the revoked parent must not be posted again");
+    assert.equal(f.reads(), 1, "the saved response does not need discovery");
+    assert.equal(f.identities(), 2);
+    assert.equal(f.files.read<Stored>("tokens.json")!.refresh, "successor.refresh");
+    assert.equal(f.files.read("oauth-exchange.json"), false);
+  } finally { f.cleanup(); }
+});
+
+test("an identity check unreachable past the saved access token's life refreshes with the saved successor instead of locking", async () => {
+  const f = fixture();
+  try {
+    f.hooks.identity = async () => { throw new TypeError("synthetic identity outage"); };
+    f.hooks.post = async form => response({ ...issued(form), refresh_token_expires_in: 14 * 86_400 });
+    await assert.rejects(f.client().token(), /TRANSPORT_FAILED/);
+    const first = f.journal(); assert.equal(first.phase, "received");
+    f.state.wall = first.response!.expires + 1;
+    assert.equal(f.client().exchangeState(), "resumable");
+    f.hooks.identity = async () => response(identity);
+    f.hooks.post = async form => response({ ...issued(form), access_token: "third.access", refresh_token: "third.refresh" });
+    assert.equal(await f.client().token(), "third.access");
+    assert.equal(f.forms.length, 2); assert.equal(f.forms[1].get("refresh_token"), "successor.refresh");
+    assert.notEqual(marker(f.forms[1]), first.id, "the successor's refresh is a new exchange");
+    assert.equal(f.client().refreshExpiresAt(), first.response!.refreshExpiresAt, "the family's deadline carries over");
+    assert.equal(f.files.read<Stored>("tokens.json")!.refresh, "third.refresh");
+    assert.equal(f.files.read("oauth-exchange.json"), false);
+  } finally { f.cleanup(); }
+});
+
+test("an unchecked successor goes only to the pinned issuer's token endpoint; its dead access token goes nowhere", async () => {
+  const f = fixture();
+  try {
+    f.hooks.identity = async () => { throw new TypeError("synthetic identity outage"); };
+    await assert.rejects(f.client().token(), /TRANSPORT_FAILED/);
+    f.state.wall = f.journal().response!.expires + 1;
+    f.bearers.length = 0; f.hooks.identity = async () => response(identity);
+    f.hooks.post = async form => response({ ...issued(form), access_token: "third.access", refresh_token: "third.refresh" });
+    assert.equal(await f.client().token(), "third.access");
+    assert.deepEqual(f.bearers, ["Bearer third.access"], "the successor's access token is never sent");
+    assert.deepEqual(f.forms.map(form => form.get("refresh_token")), ["parent.refresh", "successor.refresh"]);
+  } finally { f.cleanup(); }
+});
+
+for (const stop of ["a fresh sign-in", "a checked successor not yet saved"] as const) test(`an expired saved successor is not saved unchecked with ${stop}`, async () => {
+  const f = fixture();
+  try {
+    if (stop === "a fresh sign-in") f.hooks.identity = async () => { throw new TypeError("synthetic identity outage"); };
+    else { const write = f.files.write.bind(f.files); f.files.write = (name, value) => { if (name === "tokens.json") throw new Error("synthetic kill"); write(name, value); }; }
+    await assert.rejects(f.client().token());
+    const saved = f.journal(); assert.equal(saved.phase, stop === "a fresh sign-in" ? "received" : "committing");
+    f.state.wall = saved.response!.expires + 1;
+    if (stop === "a fresh sign-in") f.client().authorizationUrl({ fresh: true });
+    else f.files.write = Object.getPrototypeOf(f.files).write.bind(f.files);
+    await assert.rejects(f.client().token(), /OAUTH_EXCHANGE_UNCERTAIN/);
+    assert.deepEqual(f.files.read("tokens.json"), old()); assert.equal(f.forms.length, 1);
+  } finally { f.cleanup(); }
+});
+
+test("a kill between saving the unchecked successor and clearing its journal is recognized and cleared", async () => {
+  const f = fixture();
+  try {
+    f.hooks.identity = async () => { throw new TypeError("synthetic identity outage"); };
+    await assert.rejects(f.client().token(), /TRANSPORT_FAILED/);
+    f.state.wall = f.journal().response!.expires + 1;
+    const write = f.files.write.bind(f.files);
+    f.files.write = (name, value) => { if (name === "oauth-exchange.json" && value === false) throw new Error("synthetic kill"); write(name, value); };
+    await assert.rejects(f.client().token(), /synthetic kill/);
+    assert.equal(f.files.read<Stored>("tokens.json")!.refresh, "successor.refresh"); assert.equal(f.journal().phase, "received");
+    f.files.write = write; f.hooks.identity = async () => response(identity);
+    f.hooks.post = async form => response({ ...issued(form), access_token: "third.access", refresh_token: "third.refresh" });
+    assert.equal(f.client().exchangeState(), "resumable");
+    assert.equal(await f.client().token(), "third.access");
+    assert.deepEqual(f.forms.map(form => form.get("refresh_token")), ["parent.refresh", "successor.refresh"]);
+    assert.equal(f.files.read<Stored>("tokens.json")!.refresh, "third.refresh"); assert.equal(f.files.read("oauth-exchange.json"), false);
+  } finally { f.cleanup(); }
+});
+
+test("a sign-in started after a kill between the successor's two writes fences it; nothing is refreshed", async () => {
+  const f = fixture();
+  try {
+    f.hooks.identity = async () => { throw new TypeError("synthetic identity outage"); };
+    await assert.rejects(f.client().token(), /TRANSPORT_FAILED/);
+    f.state.wall = f.journal().response!.expires + 1;
+    const write = f.files.write.bind(f.files);
+    f.files.write = (name, value) => { if (name === "oauth-exchange.json" && value === false) throw new Error("synthetic kill"); write(name, value); };
+    await assert.rejects(f.client().token(), /synthetic kill/);
+    f.files.write = write; f.client().authorizationUrl({ fresh: true });
+    assert.equal(f.client().exchangeState(), "fenced");
+    await assert.rejects(f.client().token(), /OAUTH_EXCHANGE_UNCERTAIN/);
+    assert.equal(f.forms.length, 1); assert.equal(f.files.read<Stored>("tokens.json")!.refresh, "successor.refresh");
+  } finally { f.cleanup(); }
+});
+
+test("a wrong identity on the successor's next token locks it; no acquire retries the unchecked successor", async () => {
+  const f = fixture();
+  try {
+    f.hooks.identity = async () => { throw new TypeError("synthetic identity outage"); };
+    await assert.rejects(f.client().token(), /TRANSPORT_FAILED/);
+    f.state.wall = f.journal().response!.expires + 1;
+    f.hooks.identity = async () => response({ ...identity, handle: "wrong" });
+    f.hooks.post = async form => response({ ...issued(form), access_token: "third.access", refresh_token: "third.refresh" });
+    await assert.rejects(f.client().token(), /V3_IDENTITY_REFUSED/);
+    assert.equal(f.journal().phase, "locked"); assert.equal(f.journal().parentFingerprint, fingerprint("successor.refresh"));
+    assert.equal(f.client().exchangeState(), "fenced");
+    await assert.rejects(f.client().token(), /OAUTH_EXCHANGE_UNCERTAIN/);
+    assert.equal(f.forms.length, 2); assert.equal(f.files.read<Stored>("tokens.json")!.refresh, "successor.refresh");
+  } finally { f.cleanup(); }
+});
+
+for (const barrier of ["different parent", "different receipt", "fresh sign-in", "code exchange"] as const) {
+  test(`a saved successor with ${barrier} cannot authorize a request or trigger replay`, async () => {
+    const f = fixture();
+    try {
+      f.hooks.identity = async () => response({}, 503);
+      await assert.rejects(f.client().token(), /HTTP_REFUSED_503/);
+      const saved = f.journal();
+      assert.equal(saved.phase, "received");
+      assert.equal(f.client().exchangeState(), "resumable");
+      if (barrier === "different parent") f.files.write("tokens.json", { ...old(), refresh: "different.refresh" });
+      if (barrier === "different receipt") f.files.write("oauth-exchange.json", { ...saved, response: { ...saved.response!, receipt: { ...saved.response!.receipt, key: "different" } } });
+      if (barrier === "fresh sign-in") f.client().authorizationUrl({ fresh: true });
+      if (barrier === "code exchange") f.files.write("oauth-code-exchange.json", true);
+      const original = f.files.read("tokens.json");
+      assert.equal(f.client().exchangeState(), "fenced");
+      await assert.rejects(f.client().token(), /OAUTH_EXCHANGE_UNCERTAIN/);
+      await assert.rejects(f.client().token({ recoverProcessing: true }), /OAUTH_PROCESSING_RECOVERY_REFUSED/);
+      assert.deepEqual(f.files.read("tokens.json"), original);
+      assert.equal(f.forms.length, 1); assert.equal(f.reads(), 1); assert.equal(f.identities(), 1);
+    } finally { f.cleanup(); }
+  });
+}
+
+test("explicit recovery reissues the same half-finished refresh after restart", async () => {
+  const f = fixture();
+  try {
+    f.hooks.post = async () => response(issued("00000000-0000-4000-8000-000000000000"));
+    await assert.rejects(f.client().token(), /INVALID_REFRESH_EXCHANGE_RESPONSE/);
+    const interrupted = f.journal();
+    assert.equal(interrupted.phase, "processing");
+    assert.equal(interrupted.dispatches, 1);
+    assert.deepEqual(f.files.read("tokens.json"), old());
+    f.release(); f.files.acquire();
+    assert.notEqual(f.files.consumerEpoch(), interrupted.ownerEpoch);
+    await assert.rejects(f.client().token(), /OAUTH_EXCHANGE_UNCERTAIN/);
+    assert.equal(f.forms.length, 1, "normal startup does not replay a processing exchange");
+    f.state.recovering = true; f.hooks.identity = async () => response(identity);
+    f.hooks.post = async form => {
+      assert.equal(marker(form), interrupted.id);
+      assert.equal(dispatch(form), 2);
+      assert.equal(form.get("refresh_token"), old().refresh);
+      return response(issued(form, 2, 2));
+    };
+    assert.equal(await f.client().token({ recoverProcessing: true }), "new.access");
+    assert.equal(f.forms.length, 2); assert.equal(f.identities(), 1);
+    assert.equal(f.files.read<Stored>("tokens.json")!.refresh, "successor.refresh");
+    assert.equal(f.files.read("oauth-exchange.json"), false);
+    assert.equal(f.files.read("oauth-code-exchange.json"), undefined);
+  } finally { f.cleanup(); }
+});
+
+for (const reason of ["issuer refused", "issuer busy", "transport loss", "unusable response", "not a reissue", "wrong identity"] as const) {
+  test(`explicit recovery stays fenced after ${reason} and never saves a new token`, async () => {
+    const f = fixture();
+    try {
+      f.files.write("oauth-exchange.json", { ...f.eligible(), phase: "processing" });
+      f.state.recovering = true;
+      f.hooks.post = async form => {
+        if (reason === "issuer refused") return response({ error: "invalid_grant" }, 400);
+        if (reason === "issuer busy") return conflict(form);
+        if (reason === "transport loss") throw new TypeError("synthetic lost response");
+        if (reason === "unusable response") return response({});
+        return response(issued(form, 2, reason === "not a reissue" ? 1 : 2));
+      };
+      f.hooks.identity = async () => response({ ...identity, handle: "wrong" });
+      await assert.rejects(f.client().token({ recoverProcessing: true }));
+      const phase = reason === "issuer refused" ? "refused" : "processing";
+      assert.equal(f.journal().phase, phase); assert.equal(f.journal().dispatches, 2);
+      assert.equal(f.identities(), reason === "wrong identity" ? 1 : 0);
+      assert.deepEqual(f.files.read("tokens.json"), old());
+      if (phase === "refused") await assert.rejects(f.client().token({ recoverProcessing: true }), /OAUTH_PROCESSING_RECOVERY_REFUSED/);
+      await assert.rejects(f.client().token(), phase === "refused" ? /OPERATOR_OAUTH_REQUIRED/ : /OAUTH_EXCHANGE_UNCERTAIN/);
+      assert.equal(f.forms.length, 1); assert.equal(f.reads(), 1);
+    } finally { f.cleanup(); }
+  });
+}
+
+for (const barrier of ["missing discovery", "different parent", "spent budget", "pending sign-in", "undated sign-in", "crash after reservation"] as const) {
+  test(`explicit recovery performs no token POST with ${barrier}`, async () => {
+    const f = fixture();
+    try {
+      const write = f.files.write.bind(f.files);
+      const j: RefreshExchange = { ...f.eligible(), phase: "processing" };
+      if (barrier === "different parent") j.parentFingerprint = fingerprint("different.refresh");
+      if (barrier === "spent budget") j.dispatches = 8;
+      f.files.write("oauth-exchange.json", j);
+      if (barrier === "missing discovery") f.hooks.discover = async () => response({});
+      if (barrier === "pending sign-in") f.files.write("oauth-pending.json", { fresh: true, expires: f.state.wall + 60_000 });
+      if (barrier === "undated sign-in") f.files.write("oauth-pending.json", { fresh: true });
+      if (barrier === "crash after reservation") f.files.write = (name, value) => {
+        write(name, value);
+        if (name === "oauth-exchange.json") throw new Error("synthetic crash after recovery reservation");
+      };
+      await assert.rejects(f.client().token({ recoverProcessing: true }));
+      if (barrier === "crash after reservation") {
+        assert.equal(f.journal().phase, "processing"); assert.equal(f.journal().dispatches, 2);
+        await assert.rejects(f.client().token(), /OAUTH_EXCHANGE_UNCERTAIN/);
+      } else assert.deepEqual(f.journal(), j);
+      assert.equal(f.forms.length, 0); assert.equal(f.identities(), 0);
+      assert.deepEqual(f.files.read("tokens.json"), old());
+    } finally { f.cleanup(); }
+  });
+}
+
+test("recover-refresh requires the profile lock and reports success without a browser or token output", async () => {
+  const f = fixture(), out: string[] = [], calls: string[] = [];
+  try {
+    const j = { ...f.eligible(), phase: "processing" };
+    f.files.write("config.json", canonical); f.files.write("oauth-exchange.json", j);
+    const emit = (line: string) => { out.push(line); };
+    const run = async () => assert.fail("no subprocess expected");
+    const open = async () => assert.fail("no browser expected");
+    const args = ["recover-refresh", "--profile", f.root, "--json"];
+    const fetchImpl: Fetch = async (url, init) => {
+      const path = new URL(String(url)).pathname; calls.push(path);
+      if (path === "/.well-known/oauth-authorization-server") return response(metadata());
+      if (path === "/oauth/token") {
+        assert.equal(new Headers(init?.headers).get("Idempotency-Key"), `"${j.id}"`);
+        assert.equal(new Headers(init?.headers).get("Concourse-Refresh-Dispatch"), "2");
+        assert.equal(f.journal().phase, "processing");
+        return response(issued(j.id, 2, 2));
+      }
+      assert.equal(path, "/api/identity");
+      assert.deepEqual(f.files.read("tokens.json"), old());
+      return response(identity);
+    };
+    assert.equal(await main(args, run, emit, { fetchImpl, open }), 1);
+    assert.equal(JSON.parse(out.pop()!).error, "PROFILE_IN_USE"); assert.deepEqual(calls, []);
+    f.release();
+    assert.equal(await main(args, run, emit, { fetchImpl, open }), 0);
+    assert.deepEqual(out.map(line => JSON.parse(line)), [{ phase: "complete", command: "recover-refresh" }]);
+    assert.deepEqual(calls, ["/.well-known/oauth-authorization-server", "/oauth/token", "/api/identity"]);
+    assert.equal(f.files.read("oauth-exchange.json"), false);
+    f.files.acquire()();
   } finally { f.cleanup(); }
 });
 
@@ -382,7 +923,7 @@ for (const mutate of [
   } finally { f.cleanup(); }
 });
 
-for (const point of ["initial journal", "retry-eligible", "processing", "committing", "tokens", "clear"] as const) test(`storage failure at ${point} poisons only that client and preserves the durable fence`, async () => {
+for (const point of ["initial journal", "retry-eligible", "processing", "received", "committing", "tokens", "clear"] as const) test(`storage failure at ${point} poisons only that client and preserves the durable fence`, async () => {
   const f = fixture(), write = f.files.write.bind(f.files), client = f.client();
   try {
     f.hooks.post = async form => {
@@ -394,6 +935,7 @@ for (const point of ["initial journal", "retry-eligible", "processing", "committ
       if ((point === "initial journal" && name === "oauth-exchange.json" && j?.phase === "dispatch-uncertain") ||
           (point === "retry-eligible" && name === "oauth-exchange.json" && j?.phase === "retry-eligible") ||
           (point === "processing" && name === "oauth-exchange.json" && j?.phase === "processing") ||
+          (point === "received" && name === "oauth-exchange.json" && j?.phase === "received") ||
           (point === "committing" && name === "oauth-exchange.json" && j?.phase === "committing") ||
           (point === "tokens" && name === "tokens.json") ||
           (point === "clear" && name === "oauth-exchange.json" && value === false)) throw new Error(`synthetic disk ${point}`);
@@ -406,30 +948,33 @@ for (const point of ["initial journal", "retry-eligible", "processing", "committ
     assert.throws(() => client.token(), /OAUTH_STORAGE_UNCERTAIN/, "same client stays poisoned after disk recovers");
     assert.equal(f.forms.length, calls);
     if (point === "processing" || point === "retry-eligible") assert.equal(f.journal().phase, "dispatch-uncertain");
-    if (point === "committing") assert.equal(f.journal().phase, "processing");
+    if (point === "received") assert.equal(f.journal().phase, "processing");
+    if (point === "committing") assert.equal(f.journal().phase, "received");
     if (point === "tokens") {
       assert.equal(f.journal().phase, "committing");
       assert.ok(f.journal().commit);
       assert.deepEqual(f.files.read("tokens.json"), old());
     }
     const restarted = f.client();
-    if (point === "tokens" || point === "committing") {
+    if (point === "received") {
       await assert.rejects(restarted.token(), /OAUTH_EXCHANGE_UNCERTAIN/);
       assert.equal(f.forms.length, calls);
     } else {
       assert.equal(await restarted.token(), "new.access");
-      assert.equal(f.forms.length, point === "clear" ? calls : calls + 1);
+      assert.equal(f.forms.length, ["clear", "tokens", "committing"].includes(point) ? calls : calls + 1);
+      assert.equal(f.files.read("oauth-exchange.json"), false);
       if (point === "retry-eligible" || point === "processing") assert.equal(marker(f.forms[0]), marker(f.forms[1]));
     }
   } finally { f.files.write = write; f.cleanup(); }
 });
 
-for (const mismatch of ["organization", "owner", "handle", "oauth_client_id", "release_line"]) test(`candidate identity ${mismatch} mismatch keeps old credentials and processing fence`, async () => {
+for (const mismatch of ["organization", "owner", "handle", "oauth_client_id", "release_line"]) test(`candidate identity ${mismatch} mismatch keeps old credentials and locks the exchange`, async () => {
   const f = fixture();
   try {
     f.hooks.identity = async () => response({ ...identity, [mismatch]: "other" });
     await assert.rejects(f.client().token(), /V3_IDENTITY_REFUSED/);
-    assert.deepEqual(f.files.read("tokens.json"), old()); assert.equal(f.journal().phase, "processing");
+    assert.deepEqual(f.files.read("tokens.json"), old()); assert.equal(f.journal().phase, "locked");
+    assert.equal(f.journal().response, undefined);
     await assert.rejects(f.client().token(), /OAUTH_EXCHANGE_UNCERTAIN/); assert.equal(f.forms.length, 1);
   } finally { f.cleanup(); }
 });
@@ -439,8 +984,9 @@ test("identity transport loss never retries a token POST", async () => {
   try {
     f.hooks.identity = async () => { throw new Error("lost identity"); };
     await assert.rejects(f.client().token(), /TRANSPORT_FAILED/); assert.equal(f.forms.length, 1);
-    assert.deepEqual(f.files.read("tokens.json"), old()); assert.equal(f.journal().phase, "processing");
-    await assert.rejects(f.client().token(), /OAUTH_EXCHANGE_UNCERTAIN/); assert.equal(f.forms.length, 1);
+    assert.deepEqual(f.files.read("tokens.json"), old()); assert.equal(f.journal().phase, "received");
+    f.hooks.identity = async () => response(identity);
+    assert.equal(await f.client().token(), "new.access"); assert.equal(f.forms.length, 1);
   } finally { f.cleanup(); }
 });
 
@@ -809,14 +1355,14 @@ for (const version of [2, 3]) test(`a complete legacy v${version} journal stays 
   } finally { f.cleanup(); }
 });
 
-for (const status of [200, 409]) test(`a broken HTTP ${status} response body never becomes a transport-loss retry`, async () => {
+for (const status of [200, 409]) test(`a broken HTTP ${status} body: a 200 resumes the same key, a 409 locks`, async () => {
   const f = fixture();
   try {
     f.hooks.post = async form => new Response(new ReadableStream({ start(controller) { controller.error(new Error("synthetic truncated response")); } }), { status, headers: status === 409 ? conflict(form).headers : { "content-type": "application/json" } });
     await assert.rejects(f.client().token(), status === 409 ? /INVALID_REFRESH_CONFLICT/ : /INVALID_REFRESH_RESPONSE/);
-    assert.equal(f.journal().phase, "locked");
-    await assert.rejects(f.client().token(), /OAUTH_EXCHANGE_UNCERTAIN/);
-    assert.equal(f.forms.length, 1); assert.deepEqual(f.waits, []);
+    assert.equal(f.journal().phase, status === 200 ? "retry-eligible" : "locked");
+    await assert.rejects(f.client().token(), status === 200 ? /INVALID_REFRESH_RESPONSE/ : /OAUTH_EXCHANGE_UNCERTAIN/);
+    assert.equal(f.forms.length, status === 200 ? 2 : 1); assert.deepEqual(f.waits, []);
     assert.deepEqual(f.files.read("tokens.json"), old());
   } finally { f.cleanup(); }
 });

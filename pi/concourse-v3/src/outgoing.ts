@@ -12,7 +12,16 @@ export const RECEIPT_SETTLE_MS = 2 * 60_000;
 // stop after a week. Without this, every unfinished task was read once a minute forever.
 export const POLL_FREELY_MS = 60 * 60_000, POLL_MAX_GAP_MS = 60 * 60_000, POLL_STOP_MS = 7 * 24 * 60 * 60_000;
 export class Outbox {
-  constructor(private journal: Journal, private client: Pick<Client, "send" | "get" | "network">, private guard: () => void = () => {}, private now: () => number = Date.now) {}
+  private journal: Journal;
+  private client: Pick<Client, "send" | "get" | "network">;
+  private guard: () => void;
+  private now: () => number;
+  constructor(journal: Journal, client: Pick<Client, "send" | "get" | "network">, guard: () => void = () => {}, now: () => number = Date.now) {
+    this.journal = journal;
+    this.client = client;
+    this.guard = guard;
+    this.now = now;
+  }
   private observation(l: Ledger, taskId: string): number { return l.observations?.[taskId] ?? 0; }
   private advanceObservation(l: Ledger, taskId: string): void {
     l.observations ??= {};
@@ -47,14 +56,14 @@ export class Outbox {
     try { result = await this.deliver(recipient, id, parts, taskId, contextId); }
     catch (e) {
       this.guard(); const latest = this.journal.load();
-      // An HTTP 4xx or a complete JSON-RPC error answer (A2A v1.0 §9.5) is a definite refusal.
-      // Anything else, including SESSION_REPLACED after a POST, stays uncertain.
+      // An HTTP 4xx or pre-commit JSON-RPC error (A2A v1.0 §9.5) on the original
+      // attempt is a definite refusal. A lost response stays uncertain.
       const refused = e instanceof SafeError && !e.uncertain && (e.code === "A2A_REFUSED" || !!e.status && e.status < 500);
       const network = e instanceof SafeError && typeof e.details.network === "string" ? e.details.network : undefined;
       latest.outgoing[id]!.phase = refused ? "refused" : "uncertain";
       if (network && !refused) latest.outgoing[id]!.network = network;
       this.journal.save(latest);
-      if (!refused) throw new SafeError(`SEND_UNCONFIRMED_OR_REFUSED messageId=${id}${network ? ` network=${network}` : ""}`, true);
+      if (!refused) throw new SafeError("SEND_UNCONFIRMED", true, undefined, { messageId: id, ...(network ? { network } : {}) });
       const refusal = await this.refusal(e as SafeError, id, taskId);
       // A2A terminal tasks never restart, so the conversation goes on as a new task in the same
       // context. Only the server's exact TASK_TERMINAL refusal does this, and only once: the new
@@ -84,13 +93,15 @@ export class Outbox {
       return { result, messageId: id };
     } catch { return { result, messageId: id, warning: "Server accepted; local intent save failed. Retain returned task/message ID; do not resend." }; }
   }
-  // The server dedupes on messageId, so resending once after a lost response or a server error
-  // cannot deliver twice. Refusals and every other unknown keep today's no-resend handling.
+  // Retry a lost response once with the same messageId. A failed retry says
+  // nothing about the original write, even if the retry was definitively refused.
   private async deliver(...args: Parameters<Client["send"]>): Promise<Json> {
     try { return await this.client.send(...args); }
     catch (e) {
       if (!(e instanceof SafeError) || !(e.code === "TRANSPORT_FAILED" || !!e.status && e.status >= 500)) throw e;
-      this.guard(); return await this.client.send(...args);
+      this.guard();
+      try { return await this.client.send(...args); }
+      catch { throw e; }
     }
   }
   // Nothing was accepted, so reading the finished task is safe.
@@ -195,7 +206,7 @@ export class Outbox {
       // Stop after one timeout rather than spending the whole sweep's budget.
       if (failure) throw failure;
     }
-    if (start < 0 || start + page.length >= tasks.length) { this.guard(); const fresh = this.journal.load(); delete fresh.cursors.answers; this.journal.save(fresh); }
+    if (start < 0 || start + page.length >= tasks.length) { this.guard(); const fresh = this.journal.load(); if (fresh.cursors.answers !== undefined) { delete fresh.cursors.answers; this.journal.save(fresh); } }
   }
   offers(): Outgoing[] {
     this.guard(); const l = this.journal.load(), keys = new Set<string>();

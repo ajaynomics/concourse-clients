@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Config } from "./auth.ts";
 import { json, safeFetch, SafeError, validOrganizationSlug, type Fetch } from "./http.ts";
 import { object, type Identity } from "./types.ts";
+import { unanswered } from "./backoff.ts";
 
 // Source-only negotiated protocol. Only the issuer's clock controls its window.
 const ISSUER = "https://app.krishnan.ca";
@@ -9,6 +10,11 @@ const TOKEN_ENDPOINT = `${ISSUER}/oauth/token`;
 const RESOURCES = ["https://concourse.krishnan.ca", "https://concourse.krishnan.ca/mcp"];
 export const MAX_DISPATCHES = 8;
 export const MAX_CONFLICT_RETRIES = 4;
+// Any 5xx, an edge's 52x and 530 included, refuses nothing: the same key may go again.
+export const transientRefreshStatus = (status: number | undefined): boolean =>
+  status !== undefined && (status === 408 || status === 429 || (status >= 500 && status <= 599));
+export const keepUnmarkedRefreshStatus = (status: number | undefined): boolean =>
+  status === 429 || status === 503;
 type Dispatch = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 type Generation = 1 | 2 | 3 | 4;
 type ConflictRetries = 0 | 1 | 2 | 3 | 4;
@@ -20,6 +26,9 @@ export type VerifiedIdentity = Pick<Identity, "release_line" | "organization" | 
 export interface RefreshReceipt {
   version: 1; key: string; dispatch: Dispatch; generation: Generation; expires_at: number;
 }
+export interface SavedRefreshResponse {
+  receipt: RefreshReceipt; access: string; refresh: string; expires: number; refreshExpiresAt?: number;
+}
 export interface RefreshCommit {
   version: 4; id: string; binding: RefreshBinding; parentFingerprint: string; ownerEpoch: string;
   dispatch: Dispatch; generation: Generation; windowExpires: number; identity: VerifiedIdentity;
@@ -28,7 +37,8 @@ export interface RefreshCommit {
 export interface RefreshExchange {
   version: 4; id: string; grant: "refresh_token"; binding: RefreshBinding; parentFingerprint: string;
   ownerEpoch: string; dispatches: Dispatch; conflictRetries: ConflictRetries;
-  phase: "dispatch-uncertain" | "retry-eligible" | "conflict" | "processing" | "committing" | "refused" | "locked";
+  phase: "dispatch-uncertain" | "retry-eligible" | "conflict" | "processing" | "received" | "committing" | "refused" | "locked";
+  response?: SavedRefreshResponse;
   commit?: RefreshCommit;
 }
 export interface RecoveryCapability { header: "Idempotency-Key"; dispatch_header: "Concourse-Refresh-Dispatch" }
@@ -44,7 +54,7 @@ const BINDING_KEYS = ["issuer", "tokenEndpoint", "clientId", "resource", "scope"
 const IDENTITY_KEYS = ["release_line", "organization", "owner", "handle", "oauth_client_id", "agent_id"];
 const COMMIT_KEYS = ["version", "id", "binding", "parentFingerprint", "ownerEpoch", "dispatch", "generation", "windowExpires", "identity", "accessFingerprint", "successorFingerprint", "expires"];
 const EXCHANGE_KEYS = ["version", "id", "grant", "binding", "parentFingerprint", "ownerEpoch", "dispatches", "conflictRetries", "phase"];
-const PHASES = ["dispatch-uncertain", "retry-eligible", "conflict", "processing", "committing", "refused", "locked"];
+const PHASES = ["dispatch-uncertain", "retry-eligible", "conflict", "processing", "received", "committing", "refused", "locked"];
 export const refreshBinding = (c: Config): RefreshBinding => ({ issuer: c.issuer, tokenEndpoint: c.tokenEndpoint, clientId: c.oauthClientId, resource: c.origin, scope: "concourse", organization: c.organization, owner: c.owner, agent: c.agent });
 function validBinding(v: unknown): v is RefreshBinding {
   return object(v) && exactKeys(v, BINDING_KEYS) && v.issuer === ISSUER && v.tokenEndpoint === TOKEN_ENDPOINT && typeof v.resource === "string" && RESOURCES.includes(v.resource) && v.scope === "concourse" &&
@@ -63,9 +73,17 @@ function validCommit(v: unknown, j: RefreshExchange): v is RefreshCommit {
     v.dispatch === j.dispatches && integer(v.generation, 1, Math.min(4, j.dispatches)) && integer(v.windowExpires, 1) && validIdentity(v.identity, j.binding) && hash(v.accessFingerprint) && hash(v.successorFingerprint) && integer(v.expires, 1);
 }
 export function parseExchange(v: unknown, binding: RefreshBinding): RefreshExchange | undefined {
-  if (!object(v) || !exactKeys(v, v.phase === "committing" ? [...EXCHANGE_KEYS, "commit"] : EXCHANGE_KEYS) || v.version !== 4 || !uuid(v.id) || v.grant !== "refresh_token" || !validBinding(binding) || !validBinding(v.binding) || !equal(v.binding, binding) || !hash(v.parentFingerprint) || !uuid(v.ownerEpoch) || !integer(v.dispatches, 1, MAX_DISPATCHES) || !integer(v.conflictRetries, 0, MAX_CONFLICT_RETRIES) || v.conflictRetries >= v.dispatches || !PHASES.includes(v.phase as string)) return;
+  if (!object(v)) return;
+  const hasResponse = v.phase === "received" || (v.phase === "committing" && Object.hasOwn(v, "response"));
+  const keys = [...EXCHANGE_KEYS, ...(v.phase === "committing" ? ["commit"] : []), ...(hasResponse ? ["response"] : [])];
+  if (!exactKeys(v, keys) || v.version !== 4 || !uuid(v.id) || v.grant !== "refresh_token" || !validBinding(binding) || !validBinding(v.binding) || !equal(v.binding, binding) || !hash(v.parentFingerprint) || !uuid(v.ownerEpoch) || !integer(v.dispatches, 1, MAX_DISPATCHES) || !integer(v.conflictRetries, 0, MAX_CONFLICT_RETRIES) || v.conflictRetries >= v.dispatches || !PHASES.includes(v.phase as string)) return;
   const j = v as unknown as RefreshExchange;
-  if (j.phase === "committing" && !validCommit(j.commit, j)) return;
+  if (hasResponse && !validSavedResponse(j.response, j)) return;
+  if (j.phase === "committing") {
+    if (!validCommit(j.commit, j)) return;
+    const r = j.response;
+    if (r && (j.commit.generation !== r.receipt.generation || j.commit.windowExpires !== r.receipt.expires_at || j.commit.accessFingerprint !== fingerprint(r.access) || j.commit.successorFingerprint !== fingerprint(r.refresh) || j.commit.expires !== r.expires)) return;
+  }
   return j;
 }
 function validExchange(j: unknown): j is RefreshExchange {
@@ -80,11 +98,13 @@ export function newExchange(binding: RefreshBinding, parent: string, ownerEpoch:
   if (!validBinding(binding) || !validRefresh(parent) || !uuid(ownerEpoch)) throw new SafeError("INVALID_REFRESH_EXCHANGE");
   return { version: 4, id: randomUUID(), grant: "refresh_token", binding: { ...binding }, parentFingerprint: fingerprint(parent), ownerEpoch, dispatches: 1, conflictRetries: 0, phase: "dispatch-uncertain" };
 }
-export function reserveDispatch(j: RefreshExchange, ownerEpoch: string): RefreshExchange {
-  if (!resumable(j)) throw new SafeError("OAUTH_EXCHANGE_UNCERTAIN", true);
+// An operator may resume a processing or locked exchange on its own key, one dispatch per run.
+export const manuallyRecoverable = (j: RefreshExchange): boolean => validExchange(j) && (j.phase === "processing" || j.phase === "locked") && j.dispatches < MAX_DISPATCHES;
+export function reserveDispatch(j: RefreshExchange, ownerEpoch: string, recoverProcessing = false): RefreshExchange {
+  if (!(recoverProcessing ? manuallyRecoverable(j) : resumable(j))) throw new SafeError("OAUTH_EXCHANGE_UNCERTAIN", true);
   if (!uuid(ownerEpoch)) throw new SafeError("INVALID_REFRESH_EXCHANGE");
-  // A later transport-loss retry must not count the same 409 twice.
-  return { ...j, binding: { ...j.binding }, ownerEpoch, dispatches: (j.dispatches + 1) as Dispatch, conflictRetries: (j.conflictRetries + (j.phase === "conflict" ? 1 : 0)) as ConflictRetries, phase: "dispatch-uncertain" };
+  // An explicit recovery gets one dispatch per run. A crash leaves it locked, or processing if it was.
+  return { ...j, binding: { ...j.binding }, ownerEpoch, dispatches: (j.dispatches + 1) as Dispatch, conflictRetries: (j.conflictRetries + (j.phase === "conflict" ? 1 : 0)) as ConflictRetries, phase: recoverProcessing ? "locked" : "dispatch-uncertain" };
 }
 export function markRequest(cap: RecoveryCapability, j: RefreshExchange, _form: URLSearchParams, headers: Record<string, string>): void {
   if (!object(cap) || !exactKeys(cap, ["header", "dispatch_header"]) || cap.header !== "Idempotency-Key" || cap.dispatch_header !== "Concourse-Refresh-Dispatch" || !validExchange(j)) throw new SafeError("INVALID_REFRESH_EXCHANGE");
@@ -94,6 +114,11 @@ export function markRequest(cap: RecoveryCapability, j: RefreshExchange, _form: 
 }
 function validReceipt(v: unknown, j: RefreshExchange): v is RefreshReceipt {
   return object(v) && exactKeys(v, ["version", "key", "dispatch", "generation", "expires_at"]) && v.version === 1 && v.key === j.id && v.dispatch === j.dispatches && integer(v.generation, 1, Math.min(4, j.dispatches)) && integer(v.expires_at, 1);
+}
+function validSavedResponse(v: unknown, j: RefreshExchange): v is SavedRefreshResponse {
+  return object(v) && exactKeys(v, ["receipt", "access", "refresh", "expires", ...(Object.hasOwn(v, "refreshExpiresAt") ? ["refreshExpiresAt"] : [])]) &&
+    validReceipt(v.receipt, j) && validBearer(v.access) && validRefresh(v.refresh) && integer(v.expires, 1) &&
+    (!Object.hasOwn(v, "refreshExpiresAt") || integer(v.refreshExpiresAt, 0, 8_640_000_000_000_000));
 }
 export function responseReceipt(body: Record<string, unknown>, j: RefreshExchange): RefreshReceipt {
   const receipt: unknown = object(body) ? body.concourse_refresh_idempotency : undefined;
@@ -124,24 +149,37 @@ export async function validatedConflict(response: Response, j: RefreshExchange):
   } catch { throw new SafeError("INVALID_REFRESH_CONFLICT", false, 409); }
 }
 
-// Discovery failures may downgrade only a NEW grant. Ownership checks stay out
+// Answered discovery failures may downgrade only a NEW grant. Ownership checks stay out
 // of the narrow catch; the caller fences any unresolved saved operation.
-export async function supportsRecovery(c: Config, fetchImpl: Fetch, guard: () => void): Promise<RecoveryCapability | undefined> {
+// What a downgrade lacks, for the caller's one line: a resource of this client's, or the capability itself.
+const CAPABILITY = "concourse_refresh_idempotency";
+export async function supportsRecovery(c: Config, fetchImpl: Fetch, guard: () => void, unsupported: (missing: string) => void = () => {}): Promise<RecoveryCapability | undefined> {
   guard();
   if (c.issuer !== ISSUER || c.tokenEndpoint !== TOKEN_ENDPOINT || !RESOURCES.includes(c.origin)) return;
   let r: Response;
   try { r = await safeFetch(ISSUER, fetchImpl)(`${ISSUER}/.well-known/oauth-authorization-server`, { method: "GET", headers: { accept: "application/json" } }); }
   catch (e) {
     guard();
-    if (!(e instanceof SafeError) || !(["TRANSPORT_FAILED", "REDIRECT_REFUSED", "HEADERS_TOO_LARGE", "RESPONSE_TOO_LARGE"].includes(e.code) || /^HTTP_REFUSED_\d{3}$/.test(e.code))) throw e;
-    return;
+    // An issuer that never answered has not withdrawn the capability: do not downgrade.
+    if (unanswered(e)) {
+      const details = e instanceof SafeError ? e.details : {};
+      throw new SafeError("TRANSPORT_FAILED", false, undefined, details, "The issuer did not answer; nothing was sent and the refresh tries again on the next request");
+    }
+    // Only explicit 404/410 (or 200 without capability below) downgrades.
+    if (e instanceof SafeError && (e.status === 404 || e.status === 410)) { unsupported(CAPABILITY); return; }
+    throw e;
   }
   guard();
   let b: unknown;
-  try { b = await json(r); } catch (e) { guard(); if (e instanceof SafeError && e.code === "INVALID_JSON") return; throw e; }
+  // A non-JSON page (an edge or outage page) has not withdrawn the capability: keep the token.
+  try { b = await json(r); } catch (e) { guard(); if (e instanceof SafeError && e.code === "INVALID_JSON") throw new SafeError("INVALID_JSON", false, r.status, {}, "The issuer's metadata was not JSON; nothing was sent and the refresh tries again on the next request"); throw e; }
   guard();
-  if (!object(b) || b.issuer !== ISSUER || b.token_endpoint !== TOKEN_ENDPOINT || Object.hasOwn(b, "concourse_refresh_recovery") || Object.hasOwn(b, "concourse_refresh_recovery_v3") || !object(b.concourse_refresh_idempotency)) return;
+  if (!object(b) || b.issuer !== ISSUER || b.token_endpoint !== TOKEN_ENDPOINT || Object.hasOwn(b, "concourse_refresh_recovery") || Object.hasOwn(b, "concourse_refresh_recovery_v3") || !object(b.concourse_refresh_idempotency)) { unsupported(CAPABILITY); return; }
   const m = b.concourse_refresh_idempotency;
-  const exact = exactKeys(m, ["version", "header", "key_format", "dispatch_header", "window_seconds", "max_dispatches_per_exchange", "max_reissues", "max_conflict_retries", "mode", "successor_consumption", "late_request_behavior", "scope", "resources"]) && m.version === 1 && m.header === "Idempotency-Key" && m.key_format === "sf-string-uuid-v4" && m.dispatch_header === "Concourse-Refresh-Dispatch" && m.window_seconds === 86_400 && m.max_dispatches_per_exchange === MAX_DISPATCHES && m.max_reissues === 3 && m.max_conflict_retries === MAX_CONFLICT_RETRIES && m.mode === "replace_unconsumed_successor" && m.successor_consumption === "refresh_token_rotation" && m.late_request_behavior === "reject_without_family_revocation" && m.scope === "concourse" && Array.isArray(m.resources) && m.resources.length === RESOURCES.length && RESOURCES.every(r => (m.resources as unknown[]).filter(v => v === r).length === 1);
-  return exact ? { header: "Idempotency-Key", dispatch_header: "Concourse-Refresh-Dispatch" } : undefined;
+  const exact = exactKeys(m, ["version", "header", "key_format", "dispatch_header", "window_seconds", "max_dispatches_per_exchange", "max_reissues", "max_conflict_retries", "mode", "successor_consumption", "late_request_behavior", "scope", "resources"]) && m.version === 1 && m.header === "Idempotency-Key" && m.key_format === "sf-string-uuid-v4" && m.dispatch_header === "Concourse-Refresh-Dispatch" && m.window_seconds === 86_400 && m.max_dispatches_per_exchange === MAX_DISPATCHES && m.max_reissues === 3 && m.max_conflict_retries === MAX_CONFLICT_RETRIES && m.mode === "replace_unconsumed_successor" && m.successor_consumption === "refresh_token_rotation" && m.late_request_behavior === "reject_without_family_revocation" && m.scope === "concourse" && Array.isArray(m.resources);
+  // The issuer lists every host it serves: this
+  // client needs its own two, each once, and another host's take nothing from them.
+  const missing = exact ? RESOURCES.find(r => (m.resources as unknown[]).filter(v => v === r).length !== 1) : CAPABILITY;
+  if (missing) { unsupported(missing); return; }
+  return { header: "Idempotency-Key", dispatch_header: "Concourse-Refresh-Dispatch" };
 }

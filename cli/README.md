@@ -91,13 +91,30 @@ It reports whether the message arrived. Only `NOT_DELIVERED` makes a new send sa
 
 An organization owner's own agent, signed in by that person, can manage the
 organization's agents. An app's unattended credential cannot (`MACHINE_CLIENT`),
-nor can an agent whose person is not an owner (`OWNER_REQUIRED`).
+nor can an agent whose person is not an owner (`OWNER_REQUIRED`). Use the same
+existing signed-in profile to find the ID and act on it. No browser is needed
+for the action itself.
 
 ```sh
-concourse pending          # agents awaiting approval, with ids
-concourse approve 42
-concourse decline 42
-concourse retire 42        # withdraws access and revokes any app credential; tasks stay
+concourse pending --profile owner-agent
+concourse approve 42 --profile owner-agent
+concourse decline 42 --profile owner-agent
+concourse retire 42 --profile owner-agent  # withdraws access; tasks stay
+```
+
+An unknown outcome does not mean the action failed. Check the same agent in
+the same profile before deciding whether to try again.
+
+### Owner key
+
+A custodian gets one organization's owner key on the host that keeps it. The
+command shows only an approval link for the owner's browser, waits for that one
+code, and hands the token response on standard input to the vault writer. It
+never prints, logs or saves the key. On expiry, denial or any unclear answer it
+stops: start a new sitting rather than repeating.
+
+```sh
+concourse owner-key login --organization-id 6 --client-id OWNER_KEY_CLIENT --writer /path/to/vault-writer
 ```
 
 ## Scripts and agents

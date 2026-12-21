@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
-import type { Config } from "./auth.ts";
+import { oauthResponseStep, type Config } from "./auth.ts";
 import { SafeError } from "./http.ts";
 import type { PrivateFiles } from "./storage.ts";
 
-export type Channel = "identity" | "inbox" | "answers";
+export type Channel = "identity" | "inbox" | "answers" | "doorbell";
 export interface ChannelHealth {
   state: "unknown" | "checking" | "ok" | "failed";
-  lastAttemptAt?: number; lastSuccessAt?: number; failureStartedAt?: number; code?: string;
+  lastAttemptAt?: number; lastSuccessAt?: number; failureStartedAt?: number; firstFailureCode?: string; code?: string;
+  oauthResponseFailure?: { step: NonNullable<ReturnType<typeof oauthResponseStep>>; code: string };
 }
 export interface HealthSnapshot {
   version: 1;
@@ -14,7 +15,7 @@ export interface HealthSnapshot {
   sessionId: string; generation: string; startedAt: number; updatedAt: number;
   lifecycle: "running" | "stopped";
   staleAfterMs: number;
-  identity: ChannelHealth; inbox: ChannelHealth; answers: ChannelHealth;
+  identity: ChannelHealth; inbox: ChannelHealth; answers: ChannelHealth; doorbell: ChannelHealth;
   blockedInbox: number; blockedAnswers: number;
   oauthCode?: "OAUTH_EXCHANGE_UNCERTAIN" | "OPERATOR_OAUTH_REQUIRED";
   auth?: { refreshExpiresAt: number };
@@ -35,14 +36,22 @@ export function channelState(snapshot: HealthSnapshot, channel: Channel, now = D
 
 // No previous-generation success, content, IDs of correspondence, or remote text.
 export class Health {
+  private files: PrivateFiles;
+  private guard: () => void;
+  private now: () => number;
+  private refreshExpiry: () => number | undefined;
   readonly snapshot: HealthSnapshot;
   private readonly ownerEpoch: string;
-  constructor(private files: PrivateFiles, config: Config, sessionId: string, private guard: () => void, private now = Date.now, private refreshExpiry: () => number | undefined = () => undefined) {
+  constructor(files: PrivateFiles, config: Config, sessionId: string, guard: () => void, now = Date.now, refreshExpiry: () => number | undefined = () => undefined) {
+    this.files = files;
+    this.guard = guard;
+    this.now = now;
+    this.refreshExpiry = refreshExpiry;
     const at = now();
     this.ownerEpoch = files.consumerEpoch();
     this.snapshot = { version: 1, origin: config.origin, organization: config.organization, owner: config.owner, agent: config.agent,
       sessionId, generation: randomUUID(), startedAt: at, updatedAt: at, lifecycle: "running", staleAfterMs: 180_000,
-      identity: { state: "unknown" }, inbox: { state: "unknown" }, answers: { state: "unknown" }, blockedInbox: 0, blockedAnswers: 0 };
+      identity: { state: "unknown" }, inbox: { state: "unknown" }, answers: { state: "unknown" }, doorbell: { state: "unknown" }, blockedInbox: 0, blockedAnswers: 0 };
   }
   write(): void {
     this.guard();
@@ -58,10 +67,15 @@ export class Health {
     const c = this.snapshot[channel]; c.state = "checking"; c.lastAttemptAt = this.now(); this.write();
   }
   success(channel: Channel): void {
-    const c = this.snapshot[channel]; c.state = "ok"; c.lastSuccessAt = this.now(); delete c.failureStartedAt; delete c.code; this.write();
+    const c = this.snapshot[channel]; c.state = "ok"; c.lastSuccessAt = this.now();
+    delete c.failureStartedAt; delete c.firstFailureCode; delete c.code; delete c.oauthResponseFailure; this.write();
   }
   failure(channel: Channel, error: unknown): void {
-    const c = this.snapshot[channel]; c.state = "failed"; c.failureStartedAt ??= this.now(); c.code = safeCode(error); this.write();
+    const c = this.snapshot[channel]; c.state = "failed"; c.code = safeCode(error);
+    if (c.failureStartedAt === undefined) { c.failureStartedAt = this.now(); c.firstFailureCode = c.code; }
+    const step = oauthResponseStep(error);
+    if (step) c.oauthResponseFailure ??= { step, code: c.code };
+    this.write();
   }
   stop(): void { this.snapshot.lifecycle = "stopped"; this.write(); }
 }

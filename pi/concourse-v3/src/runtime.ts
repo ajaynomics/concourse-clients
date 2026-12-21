@@ -3,19 +3,18 @@ import { basename, dirname, isAbsolute } from "node:path";
 import { TokenClient, validateConfig, type Config } from "./auth.ts";
 import { PrivateFiles, FileJournal } from "./storage.ts";
 import { Client, InboxReadError, TaskReadError } from "./client.ts";
-import { Mailbox } from "./delivery.ts";
+import { Mailbox, adoptedLine } from "./delivery.ts";
 import { Outbox } from "./outgoing.ts";
 import { Replies } from "./replies.ts";
 import { doorbell } from "./doorbell.ts";
 import { SafeError, type Fetch } from "./http.ts";
 import { Lifetime } from "./lifetime.ts";
-import { attention, statusLine } from "./status.ts";
+import { explain, renderStatus } from "./status.ts";
 import { answer } from "./format.ts";
 import { Health, safeCode } from "./health.ts";
 type CustomMessage = Parameters<ExtensionAPI["sendMessage"]>[0];
 export const ANSWER_TYPE = "concourse-v3.answer";
-
-export const explain = (e: unknown) => e instanceof SafeError ? e.message : "V3 operation blocked; inspect private configuration/ledger offline";
+export { explain };
 
 // V3 tenants share identity checks; legacy staging and its `default` profile stay isolated.
 export function openProfile(path: string): { files: PrivateFiles; config: Config } {
@@ -36,6 +35,11 @@ export interface Host { fetchImpl: Fetch; current(r: Runtime): boolean; labelled
 
 // One profile: its own consumer lock, tokens, client, ledger, mailbox, outbox, doorbell and timers.
 export class Runtime {
+  private host: Host;
+  public ctx: ExtensionContext;
+  readonly files: PrivateFiles;
+  readonly config: Config;
+  readonly statusKey: string;
   readonly id: string; readonly label: string; readonly sessionId: string;
   readonly life: Lifetime; readonly journal: FileJournal; readonly tokens: TokenClient; readonly client: Client;
   readonly mailbox: Mailbox; readonly outbox: Outbox; readonly replies: Replies;
@@ -46,7 +50,12 @@ export class Runtime {
   private oauthWarned = false;
   private stopping?: Promise<void>;
 
-  constructor(private host: Host, public ctx: ExtensionContext, readonly files: PrivateFiles, readonly config: Config, readonly statusKey: string) {
+  constructor(host: Host, ctx: ExtensionContext, files: PrivateFiles, config: Config, statusKey: string) {
+    this.host = host;
+    this.ctx = ctx;
+    this.files = files;
+    this.config = config;
+    this.statusKey = statusKey;
     const where = new URL(config.origin).host;
     this.id = `${where}/${config.owner}/${config.agent}`; this.label = `${where} · ${config.owner}/${config.agent}`;
     this.sessionId = ctx.sessionManager.getSessionId();
@@ -70,12 +79,19 @@ export class Runtime {
   }
   matches(name: string): boolean { return name === this.id || name === this.label; }
   received(taskId: string): boolean { return Object.values(this.journal.load().batches).some(b => b.taskId === taskId); }
+  // A model can copy a task ID's start and invent its end. Name the ledger's own ID that starts the same way.
+  similarTask(taskId: string): string | undefined {
+    const l = this.journal.load(), head = taskId.slice(0, 8).toLowerCase();
+    const ids = [...Object.values(l.batches).map(b => b.taskId), ...Object.values(l.outgoing).map(o => o.taskId)];
+    return ids.find(id => !!id && id !== taskId && id.toLowerCase().startsWith(head));
+  }
   sent(messageId: string): boolean { return !!this.journal.load().outgoing[messageId]; }
   notify(text: string, level: "info" | "warning" = "info"): void { this.ctx.ui.notify(this.host.labelled() ? `[${this.label}] ${text}` : text, level); }
 
   start(): void {
     this.healthOperation(() => { this.checkOAuth(); this.blockedCounts(); this.health.write(); });
-    this.mailbox.recover(); this.status();
+    const adopted = this.mailbox.recover(); this.status();
+    if (adopted) this.notify(adoptedLine(adopted), "warning");
     void this.connect().catch(e => this.status(explain(e)));
     this.backstop = setInterval(() => { if (this.life.alive()) void this.refresh().catch(e => this.status(explain(e))); }, 60_000); this.backstop.unref();
   }
@@ -108,9 +124,7 @@ export class Runtime {
   status(failure?: string): void {
     if (!this.life.alive()) return;
     if (failure) { this.failures++; this.lastError = failure; }
-    let counts = { mail: 0, unconfirmed: 0, blocked: 0 };
-    try { counts = attention(this.journal.load(), this.sessionId); } catch { /* the footer never blocks on a ledger read */ }
-    this.ctx.ui.setStatus(this.statusKey, statusLine({ handle: `${this.config.owner}/${this.config.agent}`, host: new URL(this.config.origin).host, live: this.connected, checkedAt: this.checkedAt, lastOkAt: this.checkedAt, error: this.lastError, failures: this.failures }, counts));
+    this.ctx.ui.setStatus(this.statusKey, renderStatus({ config: this.config, sessionId: this.sessionId, loadLedger: () => this.journal.load(), live: this.connected, checkedAt: this.checkedAt, error: this.lastError, failures: this.failures }));
   }
   report(): string {
     const l = this.journal.load();
@@ -186,10 +200,10 @@ export class Runtime {
             const diagnostic = this.journal.load(); diagnostic.blockedInbox ??= {}; diagnostic.blockedInbox[t.id] = { code: e.code }; this.journal.save(diagnostic);
           }
         }
-        const l = this.journal.load();
+        const l = this.journal.load(), had = l.cursors.inbox;
         for (const blocked of page.blockedTasks) { l.blockedInbox ??= {}; l.blockedInbox[blocked.taskId] = { code: blocked.code }; }
         if (advance) { if (page.nextPageToken) l.cursors.inbox = page.nextPageToken; else delete l.cursors.inbox; }
-        this.journal.save(l); this.mailbox.flush();
+        if (page.blockedTasks.length || l.cursors.inbox !== had) this.journal.save(l); this.mailbox.flush();
       };
       // Deliver the head before catch-up I/O. A failed tail keeps its cursor,
       // but cannot discard fresh mail or prevent requested-answer polling.
@@ -214,6 +228,7 @@ export class Runtime {
       if (answerFailure && !(answerFailure instanceof TaskReadError && answerFailure.code === "TRANSPORT_FAILED")) throw answerFailure;
       this.life.check();
       for (const o of this.outbox.offers()) this.offerAnswer(o.messageId);
+      this.replies.kick(fn => this.life.alive() ? this.life.run(fn) : Promise.resolve(false), () => this.status(), m => this.notify(m, "warning"));
       if (failure) throw failure;
       this.checkedAt = Date.now(); this.failures = 0; this.lastError = undefined; this.status();
     });
@@ -223,7 +238,8 @@ export class Runtime {
   private connect(): Promise<void> {
     return this.life.run(async () => {
       try {
-        await this.client.identity(); this.life.check(); const token = await this.tokens.token(); this.life.check();
+        await this.client.identity(); this.life.check();
+        const token = await this.tokens.token(); this.life.check();
         await doorbell({ config: this.config, token, sessionId: this.sessionId, signal: this.life.controller.signal, fetchImpl: this.host.fetchImpl,
           ready: () => { this.life.check(); this.connected = true; this.status(); this.kick(); },
           hint: () => this.kick(),

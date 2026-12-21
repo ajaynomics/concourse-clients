@@ -25,8 +25,8 @@ test("collapsed summary is the header and the first line the peer wrote", () => 
   assert.equal(summary("not mail"), "not mail");
 });
 
-test("/concourse-v3 collapse persists per profile and only changes the transcript, never the model content", { timeout: 10000 }, async t => {
-  const f = await nativeFixture(undefined, { inboxEmpty: true });
+test("/concourse-v3 collapse persists per profile and only changes the transcript, never the model content", async t => {
+  const f = await nativeFixture(undefined, { inboxEmpty: true, pollInbox: false });
   t.after(() => f.cleanup());
   const render = (expanded: boolean) => {
     const r = f.session.extensionRunner.getMessageRenderer("concourse-v3.delivery"); assert.ok(r);

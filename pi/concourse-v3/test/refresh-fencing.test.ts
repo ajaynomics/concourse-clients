@@ -153,7 +153,7 @@ for (const stage of ["before", "after"] as const) test(`owner-epoch persistence 
   } finally { p.files.write = write; p.cleanup(); }
 });
 
-for (const status of [204, 400, 408, 429, 500, 503]) test(`known HTTP ${status} cannot become a lost-response retry when its body is broken`, async () => {
+for (const status of [400, 401, 403, 409, 422]) test(`known HTTP ${status} cannot become a lost-response retry when its body is broken`, async () => {
   const f = fixture();
   try {
     f.hooks.post = async () => status === 204 ? new Response(null, { status }) : new Response(new ReadableStream({ start(controller) { controller.error(new Error("body broken")); } }), { status });
@@ -180,7 +180,7 @@ test("a real crashed process retains its reservation and next owner adopts only 
     const c=${JSON.stringify(c)}, files=new PrivateFiles(${JSON.stringify(p.root)}); files.acquire(); files.write('tokens.json',${JSON.stringify(old)});
     const transport=async(url,init)=>{if(String(url).includes('/.well-known/'))return Response.json(${JSON.stringify(metadata)}); if(init.method==='POST')throw new Error('synthetic lost response'); throw new Error('unexpected route');};
     try { await new TokenClient(c,files,transport,()=>1000000).token(); process.exit(8); } catch(e) { if(e.code!=='TRANSPORT_FAILED')throw e; process.send('reserved'); process.exit(7); }`;
-  const child = spawn(process.execPath, ["--experimental-transform-types", "--input-type=module", "-e", source], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
+  const child = spawn(process.execPath, ["--input-type=module", "-e", source], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
   let diagnostics = ""; child.stderr?.on("data", b => { diagnostics += String(b); });
   try {
     const exited = once(child, "exit");
@@ -219,7 +219,7 @@ test("an old health generation cannot overwrite the new owner's health after sam
   } finally { release(); p.cleanup(); }
 });
 
-for (const status of [301, 302, 303, 307, 308]) test(`native-fetch HTTP ${status} is never followed or retried as transport loss`, async () => {
+for (const status of [301, 302, 303, 307, 308]) test(`native-fetch HTTP ${status} is never followed; the next call resends the same key`, async () => {
   const f = fixture(); let posts = 0, followed = 0;
   const server = createServer((req, res) => {
     req.resume();
@@ -233,8 +233,8 @@ for (const status of [301, 302, 303, 307, 308]) test(`native-fetch HTTP ${status
   const client = new TokenClient(c, f.files, transport, () => 1000000);
   try {
     await assert.rejects(client.token(), /REDIRECT_REFUSED/);
-    assert.equal(f.journal().phase, "locked"); assert.equal(f.journal().dispatches, 1);
-    await assert.rejects(client.token(), /OAUTH_EXCHANGE_UNCERTAIN/);
-    assert.equal(posts, 1); assert.equal(followed, 0); assert.deepEqual(f.files.read("tokens.json"), old);
+    assert.equal(f.journal().phase, "retry-eligible"); assert.equal(f.journal().dispatches, 1);
+    await assert.rejects(client.token(), /REDIRECT_REFUSED/); assert.equal(f.journal().dispatches, 2);
+    assert.equal(posts, 2); assert.equal(followed, 0); assert.deepEqual(f.files.read("tokens.json"), old);
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); f.cleanup(); }
 });

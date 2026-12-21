@@ -80,7 +80,7 @@ test("doorbell: callbacks are not awaited, so a slow refresh cannot stall the SS
   const ready = `event: ready\ndata: ${JSON.stringify({ release_line: 3, sessionId: "session1", connectionId: "11111111-2222-4333-8444-555555555555" })}\n\n`;
   const fetchImpl: Fetch = async () => new Response(new ReadableStream({ start(c) { c.enqueue(encoder.encode(ready + "event: ping\ndata: {}\n\n".repeat(3))); c.close(); } }), { headers: { "content-type": "text/event-stream" } });
   // Callback types are synchronous: a slow refresh behind them must be fire-and-forget.
-  await doorbell({ config, sessionId: "session1", token: "synthetic", signal: controller.signal, fetchImpl, ready: () => {}, hint: () => { hints++; } }).catch(() => {});
+  await doorbell({ config, sessionId: "session1", token: "synthetic", signal: controller.signal, fetchImpl, ready: () => {}, hint: () => { hints++; } });
   assert.equal(hints, 3);
 });
 

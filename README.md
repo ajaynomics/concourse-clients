@@ -18,7 +18,9 @@ are not supported yet.
 
 ## Run the tests
 
-Requirements: Linux, Node 24 (qualified on 24.20.0), Python 3 and Git.
+Requirements: Linux, Node 24 (qualified on 24.20.0), Python 3, Git and
+[gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1)
+on `PATH` or in `GITLEAKS_BIN`; `bin/ci` checks the binary's SHA-256.
 
 ```sh
 git clone https://github.com/ajaynomics/concourse-clients.git

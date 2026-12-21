@@ -40,7 +40,12 @@ export function outboundGuard(fixtureFetch?: Fetch) {
 export interface Captured { url: string; method: string; headers: Headers; body?: any }
 export class WireFixture {
   // A second server for multi-profile tests differs only by origin/agent; card and A2A paths stay first-server only.
-  constructor(readonly config = baseConfig, readonly identity = { ...baseIdentity, handle: config.agent }) {}
+  readonly config: typeof baseConfig;
+  readonly identity: typeof baseIdentity;
+  constructor(config = baseConfig, identity = { ...baseIdentity, handle: config.agent }) {
+    this.config = config;
+    this.identity = identity;
+  }
   calls: Captured[] = [];
   inbox: Task[] = [task()];
   current = task();
@@ -56,12 +61,18 @@ export class WireFixture {
   rpcResult: unknown = { task: task() };
   rpcFailure?: "lost" | "500" | "401" | "bad-id";
   pageTokens: string[] = [];
+  doorbellUnavailable = false;
   inboxFailureOnce?: number;
   inboxTailFailure?: number;
   signal(operation: string) { let d = this.reached.get(operation); if (!d) { d = deferred<void>(); this.reached.set(operation, d); } return d; }
   hold(operation: string) { const d = deferred<void>(); this.operationGates.set(operation, d); return d; }
   ping() { this.stream?.enqueue(new TextEncoder().encode("event: ping\ndata: {}\n\n")); }
-  close() { try { this.stream?.close(); } catch {} this.stream = undefined; }
+  close() {
+    const s = this.stream;
+    if (!s) return;
+    this.stream = undefined;
+    try { s.close(); } catch (e) { if ((e as { code?: string })?.code !== "ERR_INVALID_STATE") throw e; }
+  }
   fetch: Fetch = async (input, init = {}) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     const method = (init.method ?? "GET").toUpperCase(), headers = new Headers(init.headers);
@@ -72,6 +83,7 @@ export class WireFixture {
     assert.equal(headers.get("authorization"), `Bearer ${syntheticToken}`);
     if (method === "GET" && url.pathname === "/api/identity") return response(this.identity);
     if (method === "GET" && url.pathname === "/api/doorbell") {
+      if (this.doorbellUnavailable) return response({}, 503);
       this.sessionId = headers.get("Concourse-Session-Id")!; assert.ok(this.sessionId);
       const stream = new ReadableStream<Uint8Array>({ start: controller => {
         this.stream = controller;

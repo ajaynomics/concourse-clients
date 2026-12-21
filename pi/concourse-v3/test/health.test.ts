@@ -81,6 +81,16 @@ test("unknown, stopped, stale and generation reset are not healthy; storage is p
     h.attempt("answers"); h.failure("answers", new Error("PRIVATE token URL?query and peer content"));
     assert.equal(h.snapshot.answers.code, "LOCAL_OPERATION_FAILED");
     h.failure("answers", new SafeError("PRIVATE text not a code")); assert.equal(h.snapshot.answers.code, "LOCAL_OPERATION_FAILED");
+    now++; h.attempt("answers"); h.failure("answers", new SafeError("OAUTH_EXCHANGE_UNCERTAIN"));
+    const failed = p.files.read<HealthSnapshot>("health.json")!.answers;
+    assert.equal(failed.failureStartedAt, 1000);
+    assert.equal(failed.firstFailureCode, "LOCAL_OPERATION_FAILED");
+    assert.equal(failed.code, "OAUTH_EXCHANGE_UNCERTAIN");
+    h.success("answers");
+    assert.equal(h.snapshot.answers.firstFailureCode, undefined);
+    h.failure("answers", new SafeError("HTTP_REFUSED_503"));
+    assert.equal(h.snapshot.answers.failureStartedAt, now);
+    assert.equal(h.snapshot.answers.firstFailureCode, "HTTP_REFUSED_503");
     assert.doesNotMatch(JSON.stringify(p.files.read("health.json")), /PRIVATE|query|peer/);
     assert.equal(statSync(join(p.root, "health.json")).mode & 0o777, 0o600);
     assert.equal(statSync(join(p.root, "health.json")).uid, process.getuid!());

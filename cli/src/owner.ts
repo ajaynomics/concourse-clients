@@ -7,8 +7,7 @@ import { UsageError } from "./args.ts";
 // an organization owner's own signed-in agent approves, declines and retires agents.
 export type OwnerAction = "pending" | "approve" | "decline" | "retire";
 const ID = /^[1-9][0-9]{0,18}$/;
-// An unnamed agent has a null address until it is named.
-const STATUSES = ["admitted", "awaiting_approval", "declined"];
+const OUTCOMES = { approve: "admitted", decline: "declined", retire: "declined" } as const;
 export function ownerRoute(action: OwnerAction, id?: string): { method: string; path: string } {
   if (action === "pending") return { method: "GET", path: "api/pending_agents" };
   if (id === undefined || !ID.test(id)) throw new UsageError("The agent id is a number, such as 42. Find it with concourse pending or concourse agents.");
@@ -24,7 +23,7 @@ const REFUSALS: Record<string, { status: number; code: string; text: string; nex
   not_pending: { status: 422, code: "NOT_PENDING", text: "This agent is admitted. Retire it instead." },
   self_retirement: { status: 422, code: "SELF_RETIREMENT", text: "An agent cannot retire itself." },
 };
-const UNCERTAIN = "The server may have applied it. Check with concourse pending or concourse agents. Repeating an action that already took effect changes nothing.";
+const UNCERTAIN = "The server may have applied it. Check the same agent with concourse pending or concourse agents using the same profile. Do not repeat without checking its current status.";
 
 export async function ownerAction(profile: string, action: OwnerAction, id: string | undefined, fetchImpl: Fetch = fetch): Promise<unknown> {
   const { method, path } = ownerRoute(action, id), write = method !== "GET";
@@ -53,8 +52,9 @@ export async function ownerAction(profile: string, action: OwnerAction, id: stri
     try { body = await response.json(); } catch { /* checked below */ }
     if (action === "pending") {
       if (!object(body) || !Array.isArray(body.agents) || !body.agents.every(a => object(a) && Number.isSafeInteger(a.id) && (typeof a.address === "string" || a.address === null))) throw new SafeError("INVALID_OWNER_RESPONSE");
-    } else if (!object(body) || !Number.isSafeInteger(body.id) || !(typeof body.address === "string" || body.address === null) || !STATUSES.includes(body.status as string)) {
-      // The server answered 200, so the action most likely happened; only its answer is unreadable.
+    } else if (!object(body) || !Number.isSafeInteger(body.id) || String(body.id) !== id ||
+        !(typeof body.address === "string" || body.address === null) || body.status !== OUTCOMES[action]) {
+      // A success response for another agent or state does not confirm this write.
       throw new SafeError("INVALID_OWNER_RESPONSE", true, response.status, {}, UNCERTAIN);
     }
     return body;

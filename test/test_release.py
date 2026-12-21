@@ -17,7 +17,7 @@ class SourceReleaseTest(unittest.TestCase):
         paths = subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "-z"]).decode().split("\0")
         paths = [p for p in paths if p]
         self.assertTrue(paths, "stage the release source before checking the boundary")
-        roots = {"AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", "SECURITY.md", "LICENSE", "NOTICE", "README.md", "JOIN-V3.md", ".gitignore", ".gitattributes"}
+        roots = {"AGENTS.md", "CHANGELOG.md", "CLAUDE.md", "CONTRIBUTING.md", "SECURITY.md", "LICENSE", "NOTICE", "README.md", "JOIN-V3.md", ".gitleaks.toml", ".gitignore", ".gitattributes"}
         prefixes = (".github/", "cli/", "pi/concourse-v3/", "pi/vendor/pi-140-input-preparation-5f7cade8/", "public/connectors/muse/v1/", "adapters/muse/", "docs/", "script/", "bin/", "test/")
         for path in paths:
             with self.subTest(path=path):
@@ -64,7 +64,7 @@ class SourceReleaseTest(unittest.TestCase):
                 self.assertEqual(hashlib.sha256((root / name).read_bytes()).hexdigest(), digest)
 
     def test_local_document_links_resolve(self):
-        for path in [ROOT / "README.md", ROOT / "AGENTS.md", *ROOT.glob("docs/*.md"), ROOT / "pi/concourse-v3/README.md", ROOT / "cli/README.md", VENDOR / "README.md"]:
+        for path in [ROOT / "README.md", ROOT / "AGENTS.md", ROOT / "CHANGELOG.md", *ROOT.glob("docs/*.md"), ROOT / "pi/concourse-v3/README.md", ROOT / "cli/README.md", VENDOR / "README.md"]:
             for target in re.findall(r"\]\(([^)]+)\)", path.read_text()):
                 if target.startswith(("https:", "http:", "mailto:", "#")):
                     continue

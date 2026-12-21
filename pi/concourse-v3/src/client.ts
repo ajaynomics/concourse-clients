@@ -1,6 +1,7 @@
 import type { SendMessageRequest } from "@a2a-js/sdk";
 import type { Config } from "./auth.ts";
 import { json, safeFetch, SafeError, type Fetch } from "./http.ts";
+import { DEFAULT_LAST, MAX_LAST } from "./page.ts";
 import { object, task, type Identity, type Json, type ObjectValue, type Outcome, type Task } from "./types.ts";
 
 export const RECIPIENT_PATTERN = "^[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+$";
@@ -9,11 +10,31 @@ export function qualifiedRecipient(recipient: string): string {
   if (!new RegExp(RECIPIENT_PATTERN).test(recipient)) throw new SafeError("QUALIFIED_RECIPIENT_REQUIRED: use owner/agent, not a URL");
   return recipient;
 }
+const UUID_LAYOUT = "00000000-0000-0000-0000-000000000000";
+const TASK_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Concourse Task IDs are UUIDs. A shortened ID can only miss or name another Task.
 export function fullTaskId(id: string): string {
-  if (typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) throw new SafeError("FULL_TASK_ID_REQUIRED", false, undefined, {}, "Use the task's full ID exactly as shown, for example 123e4567-e89b-42d3-a456-426614174000, not a shortened one.");
+  if (typeof id !== "string" || !TASK_UUID.test(id)) throw new SafeError("FULL_TASK_ID_REQUIRED", false, undefined, {}, "Use the task's full ID exactly as shown, for example 123e4567-e89b-42d3-a456-426614174000, not a shortened one.");
   return id;
 }
+const PREFIX_PAGE_SIZE = 50, PREFIX_PAGE_LIMIT = 10, PREFIX_TOKEN_LIMIT = 1024;
+const QUALIFIED_PEER = new RegExp(RECIPIENT_PATTERN);
+// A2A v1.0 §4.1.3: Concourse stores named task states, not the unspecified value.
+const TASK_STATES = new Set(["TASK_STATE_SUBMITTED", "TASK_STATE_WORKING", "TASK_STATE_COMPLETED", "TASK_STATE_FAILED", "TASK_STATE_CANCELED", "TASK_STATE_INPUT_REQUIRED", "TASK_STATE_REJECTED", "TASK_STATE_AUTH_REQUIRED"]);
+type TaskSummary = { id: string; peer: string | null; state: string; lastMessageAt: string | null };
+type TaskPrefixResult = { idPrefix: string; tasks: TaskSummary[]; collision: boolean; notice?: string };
+
+function validMessageTime(value: unknown): value is string | null {
+  if (value === null) return true;
+  if (typeof value !== "string" || value.length !== 27 || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/.test(value)) return false;
+  const time = new Date(value);
+  // Validate the calendar date without losing precision in the value returned to the caller.
+  return Number.isFinite(time.getTime()) && time.toISOString() === `${value.slice(0, 23)}Z`;
+}
+function invalidPrefixPage(): SafeError {
+  return new SafeError("INVALID_TASK_PREFIX_PAGE", false, undefined, {}, "The task lookup response was invalid. No results were returned.");
+}
+
 export const TASK_FINISHED_HINT = "That task is finished. Send a new message without task_id to start a new task.";
 // A2A v1.0 §9.5: a well-formed JSON-RPC error answering OUR request id is a definite
 // refusal only for codes Concourse raises before it saves anything (§5.4 table).
@@ -63,8 +84,18 @@ export class InboxReadError extends SafeError {
 }
 
 export class Client {
+  readonly config: Config;
+  private getToken: () => Promise<string>;
+  private alive: () => boolean;
+  private observeIdentity: (event: { state: "attempt" } | { state: "success" } | { state: "failure"; error: unknown }) => void;
   readonly fetch: Fetch;
-  constructor(readonly config: Config, private getToken: () => Promise<string>, fetchImpl: Fetch = fetch, private alive: () => boolean = () => true, private observeIdentity: (event: { state: "attempt" } | { state: "success" } | { state: "failure"; error: unknown }) => void = () => {}) { this.fetch = safeFetch(config.origin, fetchImpl); }
+  constructor(config: Config, getToken: () => Promise<string>, fetchImpl: Fetch = fetch, alive: () => boolean = () => true, observeIdentity: (event: { state: "attempt" } | { state: "success" } | { state: "failure"; error: unknown }) => void = () => {}) {
+    this.config = config;
+    this.getToken = getToken;
+    this.alive = alive;
+    this.observeIdentity = observeIdentity;
+    this.fetch = safeFetch(config.origin, fetchImpl);
+  }
   private check(): void { if (!this.alive()) throw new SafeError("SESSION_REPLACED"); }
   async request(method: string, path: string, body?: unknown, guard?: () => void): Promise<unknown> {
     this.check(); guard?.();
@@ -85,24 +116,40 @@ export class Client {
     // Observation failures are local failures, outside transport/write classification.
     this.observeIdentity({ state: "success" }); return value;
   }
-  async reply(id: string, outcome: Outcome, guard?: () => void): Promise<Task> {
+  async reply(id: string, outcome: Outcome, guard?: () => void, messageId?: string): Promise<Task> {
     validOutcome(outcome); await this.identity(); this.check(); guard?.();
     const value = task(await this.request("PATCH", `tasks/${encodeURIComponent(id)}`, {
       state: outcome.state,
-      ...(outcome.parts?.length ? { message: { parts: outcome.parts } } : {}),
+      ...(outcome.parts?.length ? { message: { ...(messageId ? { messageId } : {}), parts: outcome.parts } } : {}),
       ...(outcome.artifacts?.length ? { artifacts: outcome.artifacts } : {}),
     }, guard));
     if (value.id !== id) throw new SafeError("WRONG_REPLY_TASK", true);
     return value;
   }
-  async get(id: string): Promise<Task> {
+  async get(id: string): Promise<Task> { return this.readTask(id); }
+  // One page of history: the newest `last` messages older than `before` and newer than `since`.
+  // historyOnly leaves out artifacts and the status message, which every page repeats.
+  async historyPage(id: string, page: { last?: number; before?: string; since?: string; historyOnly?: boolean }): Promise<Task> {
+    const last = page.last ?? DEFAULT_LAST;
+    if (!Number.isInteger(last) || last < 1 || last > MAX_LAST) throw new SafeError("INVALID_PAGE_SIZE", false, undefined, {}, `Use last between 1 and ${MAX_LAST}.`);
+    const query = new URLSearchParams({ historyLength: String(last), ...(page.before ? { historyBefore: page.before } : {}), ...(page.since ? { historySince: page.since } : {}), ...(page.historyOnly ? { historyOnly: "true" } : {}) });
+    const value = await this.readTask(id, query);
+    // An older server ignores the cursors and would answer with the wrong page.
+    const meta = value.metadata?.["concourse.history"];
+    if ((page.before || page.since || page.historyOnly) && (!object(meta) || (page.historyOnly && meta.historyOnly !== true))) {
+      throw new SafeError("HISTORY_PAGE_UNSUPPORTED", false, undefined, {}, "This server cannot page task history yet. Read without before, since or history_only.");
+    }
+    if ((value.history?.length ?? 0) > last) throw new TaskReadError(new SafeError("INVALID_TASK_PAGE"));
+    return value;
+  }
+  private async readTask(id: string, query?: URLSearchParams): Promise<Task> {
     // Failed identity reads are never per-Task absence/content diagnostics.
     try { await this.identity(); } catch (e) {
       if (e instanceof SafeError && (e.status === 404 || e.code === "RESPONSE_TOO_LARGE")) throw new SafeError("V3_IDENTITY_REFUSED");
       throw e;
     }
     try {
-      const value = task(await this.request("GET", `api/tasks/${encodeURIComponent(id)}`));
+      const value = task(await this.request("GET", `api/tasks/${encodeURIComponent(id)}${query ? `?${query}` : ""}`));
       if (value.id !== id) throw new SafeError("WRONG_READ_TASK");
       return value;
     } catch (e) {
@@ -116,6 +163,45 @@ export class Client {
     const b = await this.request("GET", `api/tasks?${q}`);
     if (!object(b) || !Array.isArray(b.tasks) || b.tasks.length > 50) throw new SafeError("INVALID_TASK_PAGE");
     return { ...b, tasks: b.tasks.map(task), ...(typeof b.nextPageToken === "string" && b.nextPageToken ? { nextPageToken: b.nextPageToken } : {}) };
+  }
+  async findTask(prefix: string): Promise<TaskPrefixResult> {
+    // Validate the supplied characters, including hyphen positions, before identity or token reads.
+    if (typeof prefix !== "string" || prefix.length < 6 || prefix.length > UUID_LAYOUT.length || !TASK_UUID.test(prefix + UUID_LAYOUT.slice(prefix.length))) {
+      throw new SafeError("INVALID_TASK_PREFIX", false, undefined, {}, "Use the first 6 to 36 characters of a task UUID, including any hyphens shown.");
+    }
+    const idPrefix = prefix.toLowerCase();
+    await this.identity();
+    const tasks: TaskSummary[] = [], seenTokens = new Set<string>();
+    let cursor = "", previousId = "";
+    for (let i = 0; i < PREFIX_PAGE_LIMIT; i++) {
+      const query = new URLSearchParams({ idPrefix, pageSize: String(PREFIX_PAGE_SIZE), ...(cursor ? { pageToken: cursor } : {}) });
+      const body = await this.request("GET", `api/tasks?${query}`);
+      // Older servers can silently ignore idPrefix and return an ordinary Task list.
+      if (!object(body) || !("idPrefix" in body)) {
+        throw new SafeError("TASK_PREFIX_CONTRACT_REQUIRED", false, undefined, {}, "This server did not return a task prefix summary. No results were returned.");
+      }
+      const { tasks: rows, nextPageToken, pageSize } = body;
+      if (body.idPrefix !== idPrefix || pageSize !== PREFIX_PAGE_SIZE || !Array.isArray(rows) || rows.length > pageSize ||
+          typeof nextPageToken !== "string" || nextPageToken.length > PREFIX_TOKEN_LIMIT || /[^!-~]/.test(nextPageToken) ||
+          (nextPageToken && (!rows.length || seenTokens.has(nextPageToken)))) throw invalidPrefixPage();
+      for (const row of rows) {
+        if (!object(row)) throw invalidPrefixPage();
+        const { id, peer, state, lastMessageAt } = row;
+        if (typeof id !== "string" || id.length !== UUID_LAYOUT.length || !TASK_UUID.test(id) || !id.toLowerCase().startsWith(idPrefix) || id <= previousId ||
+            (peer !== null && (typeof peer !== "string" || !QUALIFIED_PEER.test(peer))) ||
+            typeof state !== "string" || !TASK_STATES.has(state) || !validMessageTime(lastMessageAt)) throw invalidPrefixPage();
+        tasks.push({ id, peer, state, lastMessageAt });
+        previousId = id;
+      }
+      if (!nextPageToken) {
+        const collision = tasks.length > 1;
+        const notice = collision ? "Multiple visible tasks match. Use the peer, state and message time to identify the right full ID; do not guess."
+          : tasks.length === 0 ? "No visible tasks match this prefix." : undefined;
+        return { idPrefix, tasks, collision, ...(notice ? { notice } : {}) };
+      }
+      seenTokens.add(nextPageToken); cursor = nextPageToken;
+    }
+    throw new SafeError("TASK_PREFIX_PAGE_LIMIT", false, undefined, {}, "The lookup could not read every page. Use a longer prefix.");
   }
   async inbox(cursor?: string): Promise<{ tasks: Task[]; nextPageToken?: string; blockedTasks: { taskId: string; code: string }[] }> {
     const identity = await this.identity();

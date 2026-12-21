@@ -17,8 +17,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          # bin/ci scans every commit the branch adds to main, so it needs the history.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "24.20.0"
+      # bin/ci never downloads gitleaks: fetch the pinned 8.30.1 release here and
+      # check the archive. bin/gitleaks-check then checks the binary's own SHA-256.
+      - name: Install pinned gitleaks
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/gitleaks"
+          mkdir -p "$dir"
+          curl -sSfL -o "$dir/gitleaks.tgz" https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $dir/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$dir/gitleaks.tgz" -C "$dir" gitleaks
+          echo "GITLEAKS_BIN=$dir/gitleaks" >> "$GITHUB_ENV"
       - run: bin/ci
+        env:
+          # Empty on a push to main: bin/ci then scans the newest commit.
+          CI_CHANGED_FROM: ${{ github.event.pull_request.base.sha }}

@@ -72,7 +72,7 @@ const failures: [string, Fetch][] = [
   ["DNS-shaped rejection", async () => { throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ENOTFOUND" } }); }],
   ["connect-shaped rejection", async () => { throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } }); }],
   ["lost response", async () => { throw new Error("synthetic response lost after request"); }],
-  ["server error", async () => response({}, 503)],
+  ["server error", async () => response({}, 500)],
   ["refusal", async () => response({}, 400)],
   ["redirect", async () => response({}, 302)],
   ["malformed JSON", async () => new Response("not JSON")],
@@ -110,6 +110,50 @@ for (const [name, fail] of failures) test(`${name} never permits refresh/code re
     await restarted.completeAuthorization(callback(fresh));
     assert.equal(calls, 3);
     assert.equal(await restarted.token(), issued.access_token);
+  } finally { p.cleanup(); }
+});
+
+for (const status of [429, 503]) test(`unmarked refresh HTTP ${status} keeps token clear for the next lap while authorization_code still fences`, async () => {
+  const p = profile(); let calls = 0; let fail = true;
+  try {
+    p.files.acquire();
+    p.files.write("tokens.json", old);
+    const client = new TokenClient(oauth, p.files, async _url => {
+      calls++;
+      if (String(_url) === `${config.origin}/api/identity`) return response(identity);
+      return fail ? new Response("unavailable", { status }) : response(issued);
+    });
+    await assert.rejects(
+      client.token(),
+      (e: unknown) => e instanceof SafeError && e.code === `HTTP_REFUSED_${status}` && e.status === status && !e.uncertain,
+    );
+    assert.equal(calls, 1);
+    assert.equal(p.files.read("oauth-exchange.json"), false);
+    assert.equal(client.exchangeState(), "clear");
+    assert.deepEqual(p.files.read("tokens.json"), old);
+
+    fail = false;
+    assert.equal(await client.token(), issued.access_token);
+    assert.equal(calls, 2);
+    assert.equal(client.exchangeState(), "clear");
+
+    fail = true;
+    const authUrl = client.authorizationUrl({ fresh: true });
+    await assert.rejects(client.completeAuthorization(callback(authUrl)), /HTTP_REFUSED_/);
+    assert.equal(p.files.read<{ phase: string }>("oauth-code-exchange.json")!.phase, "dispatch-uncertain");
+    assert.equal(client.exchangeState(), "fenced");
+  } finally { p.cleanup(); }
+});
+
+for (const status of [408, 500, 502, 504]) test(`unmarked refresh HTTP ${status} stays fenced`, async () => {
+  const p = profile();
+  try {
+    p.files.acquire();
+    p.files.write("tokens.json", old);
+    const client = new TokenClient(oauth, p.files, async () => response({}, status));
+    await assert.rejects(client.token(), (e: unknown) => e instanceof SafeError && e.code === `HTTP_REFUSED_${status}`);
+    assert.equal(p.files.read("oauth-exchange.json"), true);
+    assert.equal(client.exchangeState(), "fenced");
   } finally { p.cleanup(); }
 });
 

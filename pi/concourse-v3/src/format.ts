@@ -1,5 +1,5 @@
 import { object, type Task } from "./types.ts";
-import { taskOutput } from "./output.ts";
+import { stateOnlyClosure, taskOutput } from "./output.ts";
 
 // Peer mail reads like mail: a short provenance header, then what the peer wrote.
 // The trust rule is stated in the system prompt; each delivery repeats a one-line
@@ -53,6 +53,8 @@ export function answer(value: unknown): string {
     const state = typeof value.status.state === "string" ? ` · ${label(value.status.state.replace("TASK_STATE_", ""))}` : "";
     const output = taskOutput(value as unknown as Task);
     const id = label(value.id);
+    const closure = stateOnlyClosure(value as unknown as Task);
+    if (closure) return `A2A reply from ${from} · task ${id}${state}\n\n${closure.text}\n\n(full task: concourse_v3_get task_id ${id})`;
     return `A2A reply from ${from} · task ${id}${state}\n\n${fenced((partsText(output.message?.parts) || "(no message)") + artifactsText(output.artifacts))}\n\n(${NOTE}; full task: concourse_v3_get task_id ${id})`;
   }
   if (Array.isArray(value.parts)) return `A2A reply from ${from}\n\n${fenced(partsText(value.parts))}\n\n(${NOTE})`;

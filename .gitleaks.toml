@@ -1,0 +1,6 @@
+# bin/gitleaks-check's rules: gitleaks's own, less any named made-up values.
+# Prefer marking a single made-up test line with gitleaks:allow; add an entry
+# here only when a fixed value repeats across files. Never allow a whole file
+# or folder: a real secret pasted into a test must still be found.
+[extend]
+useDefault = true

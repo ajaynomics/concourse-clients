@@ -4,6 +4,8 @@ import { AUTHORIZATION_WINDOW_MS, TokenClient, validateAuthConfig, validateConfi
 import { PrivateFiles, createProfile } from "./storage.ts";
 import { SafeError, httpsUrl, json, safeFetch, onboardingIdentity, validOrganizationSlug, type AdmissionReason, type Fetch, type OrganizationChoice } from "./http.ts";
 import { Loopback } from "./loopback.ts";
+import { deviceEndpoint, pollDevice, startDevice } from "./device.ts";
+import { setTimeout as sleep } from "node:timers/promises";
 import { object, type Identity } from "./types.ts";
 
 export const EXPECTED_ISSUER = "https://app.krishnan.ca";
@@ -29,12 +31,13 @@ export type SetupEvent =
   | { phase: "web_admission"; actionUrl: string; reason?: AdmissionReason; instructions: string }
   | { phase: "organization_choice"; error: string; organizations: OrganizationChoice[] }
   | { phase: "complete"; identity: { origin: string; organization: string; owner: string; agent: string }; configPath: string };
-export interface SignupOptions { profile: string; origin?: string; agent?: string; oauthClientId?: string; resume?: boolean; organization?: string; noOpen?: boolean }
-export interface SetupDependencies { fetchImpl?: Fetch; emit?(event: SetupEvent): void; open?(url: string): Promise<void>; signal?: AbortSignal; timeoutMs?: number }
+export interface SignupOptions { profile: string; origin?: string; agent?: string; oauthClientId?: string; resume?: boolean; organization?: string; noOpen?: boolean; device?: boolean }
+export interface SetupDependencies { fetchImpl?: Fetch; emit?(event: SetupEvent): void; open?(url: string): Promise<void>; signal?: AbortSignal; timeoutMs?: number; now?(): number; sleep?(ms: number, signal: AbortSignal): Promise<unknown> }
 // A browser on another computer cannot reach this host's loopback listener; the human
 // pastes the failed page's address back and the agent replays it locally (RFC 8252 §7.3).
 export const REMOTE_BROWSER = "If your browser is on another computer and ends on a page that will not load, copy that page's full address and give it to the agent within 10 minutes of approving. The agent runs: script/concourse-v3 callback --url '<address>'";
 const AUTHORIZATION_INSTRUCTIONS = `Open this link and approve. ${REMOTE_BROWSER}`;
+const DEVICE_INSTRUCTIONS = "Open this link in any browser, on any computer, and approve. This command waits and finishes by itself; nothing needs copying back.";
 
 function exactOrigin(origin: string): void { if (typeof origin !== "string" || origin.length > 2048 || httpsUrl(origin).origin !== origin) throw new SafeError("EXPECTED_EXACT_ORIGIN"); }
 function validateMetadata(v: Metadata): Metadata {
@@ -216,7 +219,8 @@ export async function signup(options: SignupOptions, deps: SetupDependencies = {
   } finally { await listener.close(); release?.(); files.close(); }
 }
 // Explicit same-client recovery, never a retry of the uncertain rotating grant.
-export async function login(options: { profile: string; noOpen?: boolean }, deps: SetupDependencies = {}): Promise<"complete"> {
+export async function login(options: { profile: string; noOpen?: boolean; device?: boolean }, deps: SetupDependencies = {}): Promise<"complete"> {
+  if (options.device) return loginDevice(options, deps);
   const files = new PrivateFiles(options.profile), listener = new Loopback();
   let release: (() => void) | undefined;
   try {
@@ -233,13 +237,7 @@ export async function login(options: { profile: string; noOpen?: boolean }, deps
     const pending = files.read<{ expires: number }>("oauth-pending.json")!;
     const wait = listener.wait("/callback", state, Math.min(deps.timeoutMs ?? AUTHORIZATION_WINDOW_MS, Math.max(1, pending.expires - Date.now())), deps.signal, async q => {
       guard();
-      await tokens.completeAuthorization({ code: q.get("code")!, state: q.get("state")!, iss: q.get("iss")! }, async access => {
-        guard();
-        const result = await onboardingIdentity(config.origin, access, config.organization, fetchImpl); guard();
-        if (result.status !== 200) throw new SafeError("V3_IDENTITY_REFUSED");
-        const id = validateIdentity(result.body, config.oauthClientId);
-        if (id.owner !== config.owner || id.organization !== config.organization || id.handle !== config.agent) throw new SafeError("V3_IDENTITY_REFUSED");
-      });
+      await tokens.completeAuthorization({ code: q.get("code")!, state: q.get("state")!, iss: q.get("iss")! }, savedIdentity(config, fetchImpl, guard));
       guard();
     }, config.issuer);
     void wait.catch(() => {});
@@ -249,6 +247,39 @@ export async function login(options: { profile: string; noOpen?: boolean }, deps
     deps.emit?.({ phase: "complete", identity: { origin: config.origin, organization: config.organization, owner: config.owner, agent: config.agent }, configPath: `${options.profile}/config.json` });
     return "complete";
   } finally { await listener.close(); release?.(); files.close(); }
+}
+// The new access token must belong to exactly the saved organization, owner and handle.
+function savedIdentity(config: Config, fetchImpl: Fetch, guard: () => void): (access: string) => Promise<void> {
+  return async access => {
+    guard();
+    const result = await onboardingIdentity(config.origin, access, config.organization, fetchImpl); guard();
+    if (result.status !== 200) throw new SafeError("V3_IDENTITY_REFUSED");
+    const id = validateIdentity(result.body, config.oauthClientId);
+    if (id.owner !== config.owner || id.organization !== config.organization || id.handle !== config.agent) throw new SafeError("V3_IDENTITY_REFUSED");
+  };
+}
+// The same sign-in by device code (RFC 8628): no listener and no callback address to carry.
+async function loginDevice(options: { profile: string; noOpen?: boolean }, deps: SetupDependencies): Promise<"complete"> {
+  const files = new PrivateFiles(options.profile);
+  let release: (() => void) | undefined;
+  try {
+    release = files.acquire();
+    const signal = deps.signal ?? new AbortController().signal;
+    const guard = () => { if (!files.ownsConsumer() || signal.aborted) throw new SafeError("SETUP_CANCELLED"); };
+    guard();
+    const config = validateConfig(files.read<Config>("config.json")!);
+    if (config.auth.kind !== "oauth") throw new SafeError("NOT_OAUTH");
+    const fetchImpl = deps.fetchImpl ?? fetch, now = deps.now ?? Date.now;
+    const tokens = new TokenClient(config, files, fetchImpl, now, guard);
+    const start = await startDevice(await deviceEndpoint(config, fetchImpl), config, fetchImpl); guard();
+    deps.emit?.({ phase: "authorization", actionUrl: start.link, instructions: DEVICE_INSTRUCTIONS }); guard();
+    if (!options.noOpen) { await deps.open?.(start.link); guard(); }
+    const clock = { now, signal, guard, sleep: deps.sleep ?? ((ms: number, s: AbortSignal) => sleep(ms, undefined, { signal: s })) };
+    await pollDevice(start, deps.timeoutMs ?? AUTHORIZATION_WINDOW_MS, clock, () => tokens.completeDeviceAuthorization(start.deviceCode, savedIdentity(config, fetchImpl, guard)));
+    guard();
+    deps.emit?.({ phase: "complete", identity: { origin: config.origin, organization: config.organization, owner: config.owner, agent: config.agent }, configPath: `${options.profile}/config.json` });
+    return "complete";
+  } finally { release?.(); files.close(); }
 }
 export async function doctor(profile: string, fetchImpl: Fetch = fetch): Promise<{ phase: "healthy"; identity: { origin: string; organization: string; owner: string; agent: string } }> {
   const files = new PrivateFiles(profile); let release: (() => void) | undefined;
@@ -260,6 +291,16 @@ export async function doctor(profile: string, fetchImpl: Fetch = fetch): Promise
     const id = validateIdentity(result.body, config.oauthClientId);
     if (id.owner !== config.owner || id.organization !== config.organization || id.handle !== config.agent) throw new SafeError("V3_IDENTITY_REFUSED");
     return { phase: "healthy", identity: { origin: config.origin, organization: id.organization, owner: id.owner, agent: id.handle } };
+  } finally { release?.(); files.close(); }
+}
+// No browser, new grant, or mail. The issuer rechecks eligibility on this dispatch.
+export async function recoverRefresh(profile: string, fetchImpl: Fetch = fetch): Promise<void> {
+  const files = new PrivateFiles(profile); let release: (() => void) | undefined;
+  try {
+    try { release = files.acquire(); } catch { throw new SafeError("PROFILE_IN_USE"); }
+    const config = validateConfig(files.read<Config>("config.json")!);
+    const tokens = new TokenClient(config, files, fetchImpl);
+    await tokens.token({ recoverProcessing: true });
   } finally { release?.(); files.close(); }
 }
 export interface JoinOptions { agent: string; profile: string; organization?: string; noOpen?: boolean }

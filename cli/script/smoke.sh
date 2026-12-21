@@ -28,7 +28,10 @@ set +e; "$BIN" frobnicate >/dev/null 2>&1; code=$?; set -e
 
 # A synthetic Concourse: identity for one token, 401 for any other, one A2A peer.
 cd "$WORK"
-openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 1 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 >/dev/null 2>&1
+if ! openssl_err=$(openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 1 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 2>&1 >/dev/null); then
+  printf '%s\n' "$openssl_err" >&2
+  fail "openssl req failed"
+fi
 cat > stub.mjs <<'EOF'
 import { createServer } from "node:https";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -45,11 +48,12 @@ const server = createServer({ key: readFileSync("key.pem"), cert: readFileSync("
   }
   send(404, {});
 });
-server.listen(0, "127.0.0.1", () => writeFileSync("port", String(server.address().port)));
+server.listen(0, "127.0.0.1", () => writeFileSync("port.fifo", `${server.address().port}\n`));
 EOF
+mkfifo port.fifo
 "$NODE" stub.mjs & STUB=$!
-i=0; while [ ! -s port ]; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "stub did not start"; sleep 0.1; done
-PORT=$(cat port)
+PORT=$(timeout 10 head -n 1 port.fifo) || fail "stub did not start"
+[ -n "$PORT" ] || fail "stub did not report a port"
 
 expires=$(( $(date +%s) * 1000 + 3600000 ))
 profile() { # NAME TOKEN PORT

@@ -12,6 +12,6 @@ test("mail checks advertise queue effects, unlike passive task reads", () => {
   install(pi, async () => { throw new Error("Registration must not call HTTP"); });
   assert.equal(tools.get("concourse_v3_check")?.annotations?.readOnlyHint, false);
   assert.match(tools.get("concourse_v3_check")!.description, /follow-up queue/);
-  for (const name of ["find", "get", "list"]) assert.equal(tools.get(`concourse_v3_${name}`)?.annotations?.readOnlyHint, true);
+  for (const name of ["find", "find_task", "get", "list"]) assert.equal(tools.get(`concourse_v3_${name}`)?.annotations?.readOnlyHint, true);
   for (const tool of tools.values()) assert.equal(tool.executionMode, "sequential");
 });

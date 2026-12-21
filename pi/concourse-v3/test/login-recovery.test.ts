@@ -9,6 +9,7 @@ import { TokenClient, type Config } from "../src/auth.ts";
 import { login } from "../src/onboarding.ts";
 import { Loopback } from "../src/loopback.ts";
 import { config, identity, profile, response } from "./helpers.ts";
+import { callbackClock, cancelOnCallbackFailure, expireCallback } from "./callback-clock.ts";
 import type { Fetch } from "../src/http.ts";
 
 const noProcess = async () => { throw new Error("No child processes in recovery tests"); };
@@ -115,28 +116,35 @@ for (const mismatch of ["owner", "organization", "handle", "oauth_client_id", "r
       assert.equal(f.files.read<{ phase: string }>("oauth-code-exchange.json")!.phase, "dispatch-uncertain");
       assert.doesNotMatch(output.join("\n"), /synthetic-private|synthetic-new/);
       assert.equal(JSON.parse(output.at(-1)!).error, mismatch === "failed" ? "HTTP_REFUSED_500" : "V3_IDENTITY_REFUSED");
+      assert.equal(JSON.parse(output.at(-1)!).oauthResponseStep, "identity");
     } finally { f.cleanup(); }
   });
 }
 
 for (const mode of ["denied", "cancelled", "timed-out", "open-failed"] as const) {
-  test(`${mode} fresh login releases port/lock and retains old fence`, async () => {
-    const f = await fixture();
+  test(`${mode} fresh login releases port/lock and retains old fence`, async t => {
+    const f = await fixture(), clock = callbackClock(t), controller = new AbortController();
+    let browser: Promise<number> | undefined;
     try {
-      const controller = new AbortController(); const output: string[] = []; let browser: Promise<number> | undefined;
+      const output: string[] = [];
       const args = ["login", "--profile", f.root, "--json", ...(mode === "open-failed" ? [] : ["--no-open"])];
-      assert.equal(await main(args, noProcess, line => {
+      const window = mode === "timed-out" ? 50 : 5000;
+      const start = (ready: () => void, signal: AbortSignal) => main(args, noProcess, line => {
         output.push(line); const event = JSON.parse(line);
         if (event.phase === "authorization") {
-          if (mode === "denied") browser = fetch(callback(event.actionUrl, true)).then(r => r.status);
+          if (mode === "denied") browser = cancelOnCallbackFailure(fetch(callback(event.actionUrl, true)).then(r => r.status), controller);
           if (mode === "cancelled") controller.abort();
+          ready();
         }
-      }, { signal: controller.signal, timeoutMs: mode === "timed-out" ? 50 : 5000, fetchImpl: async () => { assert.fail("No token or identity HTTP expected"); }, open: async () => { throw new Error("synthetic-private-open-error"); } }), 1);
+      }, { signal, timeoutMs: window, fetchImpl: async () => { assert.fail("No token or identity HTTP expected"); }, open: async () => { throw new Error("synthetic-private-open-error"); } });
+      const result = mode === "timed-out" ? await expireCallback(clock, window, start) : await start(() => {}, controller.signal);
+      assert.equal(result, 1);
       if (browser) assert.equal(await browser, 200);
       f.assertPreserved(); await f.assertReleased();
       assert.equal(JSON.parse(output.at(-1)!).error, { denied: "AUTHORIZATION_DENIED", cancelled: "SETUP_CANCELLED", "timed-out": "CALLBACK_TIMEOUT", "open-failed": "LOCAL_PROFILE_OR_INSTALL_REFUSED" }[mode]);
+      assert.deepEqual(clock.pending(), [], "cleanup consumes the pending callback timer");
       assert.doesNotMatch(output.join("\n"), /synthetic-private/);
-    } finally { f.cleanup(); }
+    } finally { controller.abort(); f.cleanup(); }
   });
 }
 

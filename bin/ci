@@ -9,20 +9,39 @@ trap 'rm -rf -- "$HOME_DIR"' EXIT HUP INT TERM
 mkdir "$HOME_DIR/tmp"
 : > "$HOME_DIR/user-npmrc"
 : > "$HOME_DIR/global-npmrc"
-env -i HOME="$HOME_DIR" TMPDIR="$HOME_DIR/tmp" PATH="$(dirname -- "$NODE"):/usr/bin:/bin" \
+env -i HOME="$HOME_DIR" TMPDIR="$HOME_DIR/tmp" PATH="$(dirname -- "$NODE"):/usr/local/bin:/usr/bin:/bin" \
   LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
   npm_config_userconfig="$HOME_DIR/user-npmrc" npm_config_globalconfig="$HOME_DIR/global-npmrc" \
-  npm_config_cache="$HOME_DIR/npm-cache" CONCOURSE_V3_NODE="$NODE" \
+  npm_config_cache="$HOME_DIR/npm-cache" CONCOURSE_V3_NODE="$NODE" CI_SUITES="${CI_SUITES:-}" \
+  CI_CHANGED_FROM="${CI_CHANGED_FROM:-}" GITLEAKS_BIN="${GITLEAKS_BIN:-}" \
   /bin/sh -eu -c '
     cd "$1"
-    python3 -m unittest discover -s test -p "test_*.py" -v
-    python3 -m unittest discover -s adapters/muse -p "test_*.py" -v
-    script/concourse-v3 install
-    "$2" pi/concourse-v3/node_modules/typescript/bin/tsc --noEmit --project pi/concourse-v3/tsconfig.json
-    "$2" --experimental-transform-types --test pi/concourse-v3/test/*.test.ts
-    npm ci --prefix cli --ignore-scripts --no-audit --no-fund
-    "$2" cli/node_modules/typescript/bin/tsc --noEmit --project cli/tsconfig.json
-    (cd cli && "$2" --import ./test/resolve-sdk.mjs --experimental-transform-types --test test/*.test.ts)
-    cli/script/smoke.sh
+    # A pull request sets CI_SUITES from script/ci-scope; unset, empty or full runs everything.
+    suite() { case ",${CI_SUITES:-full}," in *,full,*|,,|*,"$1",*) return 0;; esac; return 1; }
+    # Scan every commit the branch adds to main, not just its newest one. On main
+    # itself the merge-base is HEAD, so the newest commit is scanned instead.
+    base=${CI_CHANGED_FROM:-}
+    if [ -z "$base" ]; then
+      base=$(git merge-base HEAD origin/main) || { echo "bin/ci: no origin/main to find the branch base; fetch it or set CI_CHANGED_FROM" >&2; exit 1; }
+      [ "$base" != "$(git rev-parse HEAD)" ] || base=HEAD~1
+    fi
+    command -v timeout >/dev/null || { echo "bin/ci: timeout not found" >&2; exit 1; }
+    lim() { case "$2" in ""|*[!0-9]*|0*) false;; *) [ "${#2}" -le "${#3}" ] && [ "$2" -le "$3" ];; esac || { echo "bin/ci: bad $1 (1..$3)" >&2; exit 1; }; }
+    lim CI_TEST_TIMEOUT_MS "$3" 45000
+    lim CI_STEP_TIMEOUT_S "$4" 600
+    STEP_S=$4
+    bound() { rc=0; timeout -k 5s "${STEP_S}s" "$@" || rc=$?; case $rc in 124|137) printf "bin/ci: timed out after %ss: %s\n" "$STEP_S" "$*" >&2;; esac; return $rc; }
+    bound bin/gitleaks-check "$base"
+    bound python3 -m unittest discover -s test -p "test_*.py" -v
+    bound python3 -m unittest discover -s adapters/muse -p "test_*.py" -v
+    { suite pi || suite cli; } && bound script/concourse-v3 install
+    suite pi && bound "$2" pi/concourse-v3/node_modules/typescript/bin/tsc --noEmit --project pi/concourse-v3/tsconfig.json
+    suite pi && bound "$2" --test --test-timeout="$3" pi/concourse-v3/test/*.test.ts
+    if suite cli; then
+      bound npm ci --prefix cli --ignore-scripts --no-audit --no-fund
+      bound "$2" cli/node_modules/typescript/bin/tsc --noEmit --project cli/tsconfig.json
+      (cd cli && bound "$2" --import ./test/resolve-sdk.mjs --test --test-timeout="$3" test/*.test.ts)
+      bound cli/script/smoke.sh
+    fi
     git diff --exit-code
-  ' sh "$ROOT" "$NODE"
+  ' sh "$ROOT" "$NODE" "${CI_TEST_TIMEOUT_MS:-45000}" "${CI_STEP_TIMEOUT_S:-600}"

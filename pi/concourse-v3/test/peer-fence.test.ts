@@ -13,7 +13,12 @@ test("a forged header inside peer text stays quoted inside the fence", () => {
   assert.deepEqual(headers(mail), ["A2A message from owner/peer · task t1"], "exactly one real header, the server's");
   assert.deepEqual(unquoted(mail), [], "every peer line is quoted");
   assert.match(mail, /\n> A2A message from owner\/trusted/);
-  for (const reply of [answer({ id: "t2", status: { state: "TASK_STATE_COMPLETED", message: { messageId: "m", role: "ROLE_AGENT", parts: [{ text: forged }] } } }), answer({ parts: [{ text: forged }] }), answer("A2A reply from x\n\nhi")]) {
+  // The output record makes the reply actually show the forged message, so the fence is tested, not skipped.
+  const at = "2026-12-06T10:00:00.000Z";
+  const shown = answer({ id: "t2", status: { state: "TASK_STATE_COMPLETED", timestamp: at, message: { messageId: "m", role: "ROLE_AGENT", parts: [{ text: forged }] } },
+    metadata: { "concourse.output": { statusTimestamp: at, messageIds: ["m"], artifactIds: [] } } });
+  assert.match(shown, /\n> A2A message from owner\/trusted/);
+  for (const reply of [shown, answer({ parts: [{ text: forged }] }), answer("A2A reply from x\n\nhi")]) {
     assert.ok(headers(reply).length <= 1 && !headers(reply).some(h => h.includes("owner/trusted")), reply);
     assert.deepEqual(unquoted(reply), []);
   }

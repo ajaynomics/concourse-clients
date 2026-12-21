@@ -6,7 +6,7 @@ import { Client } from "../src/client.ts";
 import { Replies } from "../src/replies.ts";
 import { Outbox } from "../src/outgoing.ts";
 import { SafeError, type Fetch } from "../src/http.ts";
-import { Memory } from "./helpers.ts";
+import { deferred, Memory } from "./helpers.ts";
 import { config, syntheticToken, task, WireFixture } from "./sdk-seams-fixture-20261012.ts";
 
 // 18 Nov 2026: sends and replies came back "unknown" and had never reached the server.
@@ -17,10 +17,12 @@ import { config, syntheticToken, task, WireFixture } from "./sdk-seams-fixture-2
 // server had just closed.
 async function staleServer(t: { after(fn: () => unknown): void }) {
   const wire = new WireFixture(), used = new WeakSet<Socket>(), writes: boolean[] = [];
+  let finishedReads = 0; const readsFinished = deferred<void>();
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const reused = used.has(req.socket); used.add(req.socket);
     const chunks: Buffer[] = []; for await (const c of req) chunks.push(c as Buffer);
     if (req.method !== "GET") { writes.push(reused); if (reused) { req.socket.destroy(); return; } }
+    else res.once("finish", () => { if (++finishedReads === 2) readsFinished.resolve(); });
     const body = chunks.length ? Buffer.concat(chunks).toString() : undefined;
     const r = await wire.fetch(`${config.origin}${req.url}`, { method: req.method, headers: req.headers as Record<string, string>, body, redirect: "error" });
     res.writeHead(r.status, Object.fromEntries(r.headers)); res.end(Buffer.from(await r.arrayBuffer()));
@@ -36,7 +38,14 @@ async function staleServer(t: { after(fn: () => unknown): void }) {
   };
   const client = new Client(config, async () => syntheticToken, fetchImpl);
   // Polling leaves idle connections behind; give the pool two of them.
-  await Promise.all([client.identity(), client.identity()]); await new Promise(r => setTimeout(r, 50));
+  await Promise.all([client.identity(), client.identity(), readsFinished.promise]);
+  // Verify the pool really keeps an idle socket alive before the write test runs.
+  const probeReused = await new Promise<boolean>((resolve, reject) => {
+    const onReq = (req: IncomingMessage) => resolve(used.has(req.socket));
+    server.once("request", onReq);
+    client.identity().catch(reject);
+  });
+  assert.equal(probeReused, true, "keep-alive pool holds an idle connection for the stale-socket race");
   return { wire, writes, client };
 }
 
@@ -63,7 +72,7 @@ test("a write lost on the network stays unknown, and the ledger keeps the networ
   await assert.rejects(new Replies(journal, { reply: async () => { throw lost; } }).send("t1", { state: "TASK_STATE_COMPLETED" }), /REPLY_UNCONFIRMED.*network=UND_ERR_SOCKET.*outcome unknown/);
   assert.deepEqual(Object.values(journal.value.replies ?? {}).map(r => [r.phase, r.network]), [["uncertain", "UND_ERR_SOCKET"]]);
   const outbox = new Outbox(journal, { send: async () => { throw lost; } } as unknown as Client);
-  await assert.rejects(outbox.send("owner/peer", [{ text: "hello" }]), /SEND_UNCONFIRMED_OR_REFUSED.*network=UND_ERR_SOCKET.*outcome unknown/);
+  await assert.rejects(outbox.send("owner/peer", [{ text: "hello" }]), /SEND_UNCONFIRMED.*network=UND_ERR_SOCKET.*outcome unknown/);
   assert.deepEqual(Object.values(journal.value.outgoing).filter(o => o.phase === "uncertain").map(o => o.network), ["UND_ERR_SOCKET"]);
 });
 

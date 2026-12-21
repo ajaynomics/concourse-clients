@@ -68,7 +68,8 @@ test("an unknown send outcome exits 1 with its message ID, is never resent, and 
   const lost = await f.run(["send", "peer/agent", "Hello", "--json"]);
   const blocked = lost.last(), posts = f.server.posts();
   assert.equal(lost.code, 1); assert.equal(blocked.phase, "blocked"); assert.equal(blocked.uncertain, true);
-  assert.match(blocked.error, /^SEND_UNCONFIRMED_OR_REFUSED messageId=/);
+  assert.equal(blocked.error, "SEND_UNCONFIRMED");
+  assert.match(blocked.messageId, /^[0-9a-f-]{36}$/);
   // The shared Outbox may repeat once with the SAME ID after transport loss; the server dedupes it.
   assert.ok(posts.length >= 1 && posts.length <= 2);
   assert.ok(posts.every(p => p.body.params.message.messageId === blocked.messageId));
@@ -121,8 +122,8 @@ test("reply sends the explicit outcome to the received task", async t => {
   const asked = await f.run(["reply", TASK, "Which branch?", "--state", "input-required"]);
   assert.equal(asked.code, 0); assert.equal(asked.text, `Replied to task ${TASK}. It is now input-required.`);
   const patch = f.server.calls.find(c => c.method === "PATCH")!;
-  assert.deepEqual(patch.body, { state: "TASK_STATE_INPUT_REQUIRED", message: { parts: [{ text: "Which branch?" }] } });
   const intents = Object.values(f.read<Ledger>("ledger.json")!.replies!);
+  assert.deepEqual(patch.body, { state: "TASK_STATE_INPUT_REQUIRED", message: { messageId: intents[0].id, parts: [{ text: "Which branch?" }] } });
   assert.deepEqual(intents.map(i => i.phase), ["accepted"]);
 
   f.server.routes.set(`PATCH /tasks/${TASK}`, () => json({}, 422));

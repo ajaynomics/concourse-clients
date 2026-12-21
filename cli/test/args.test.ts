@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listState, parse, profilePath, resolveProfile, taskState, STATES } from "../src/args.ts";
+import { openBrowser, version as cliVersion } from "../src/main.ts";
 import { parseArgs as launcherArgs } from "../../pi/concourse-v3/cli.ts";
 import { cli, noNetwork, profile } from "./fixture.ts";
 
@@ -91,4 +93,47 @@ test("profile commands refuse other platforms and missing profiles plainly", asy
   mkdirSync(join(p.home, ".local/state/concourse-v3/draft"), { mode: 0o700 });
   const draft = await cli(["inbox", "--profile", "draft", "--json"], { home: p.home });
   assert.equal(draft.last().error, "PROFILE_NOT_CONFIGURED");
+});
+
+test("resolveProfile treats only ENOENT as no profiles and surfaces EACCES/ENOTDIR", t => {
+  const emptyHome = mkdtempSync(join(tmpdir(), "concourse-args-"));
+  t.after(() => { try { chmodSync(join(emptyHome, ".local/state/concourse-v3"), 0o700); } catch {} rmSync(emptyHome, { recursive: true, force: true }); });
+  // Absent root (ENOENT) -> PROFILE_REQUIRED.
+  assert.throws(() => resolveProfile(undefined, { HOME: emptyHome }), (e: any) => e.code === "PROFILE_REQUIRED");
+  // Non-directory at root (ENOTDIR) -> must throw ENOTDIR, not PROFILE_REQUIRED.
+  mkdirSync(join(emptyHome, ".local/state"), { recursive: true });
+  writeFileSync(join(emptyHome, ".local/state/concourse-v3"), "not-a-dir");
+  assert.throws(() => resolveProfile(undefined, { HOME: emptyHome }), (e: NodeJS.ErrnoException) => e.code === "ENOTDIR");
+  // Unreadable root (EACCES) -> must throw EACCES, not PROFILE_REQUIRED.
+  rmSync(join(emptyHome, ".local/state/concourse-v3"));
+  mkdirSync(join(emptyHome, ".local/state/concourse-v3"), { mode: 0o000 });
+  assert.throws(() => resolveProfile(undefined, { HOME: emptyHome }), (e: NodeJS.ErrnoException) => e.code === "EACCES");
+});
+
+test("openBrowser prints one warning line without echoing URL query when xdg-open cannot spawn", async t => {
+  const originalPath = process.env.PATH;
+  process.env.PATH = "";
+  t.after(() => { process.env.PATH = originalPath; });
+  const warnings: string[] = [];
+  await openBrowser(
+    "https://concourse.invalid/authorize?state=secret-state-token",
+    line => warnings.push(line),
+  );
+  assert.equal(warnings.length, 1, `expected one warning line, got ${JSON.stringify(warnings)}`);
+  assert.match(warnings[0], /Warning:.*xdg-open.*ENOENT/);
+  assert.equal(warnings[0].includes("secret-state-token"), false, "warning must not echo URL query");
+});
+
+test("version walks ENOENT parents cleanly and throws on corrupt package.json", t => {
+  const dir = mkdtempSync(join(tmpdir(), "concourse-ver-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bad = join(dir, "bad");
+  mkdirSync(bad);
+  writeFileSync(join(bad, "package.json"), "{not-json");
+  assert.throws(() => cliVersion(bad), SyntaxError);
+
+  const nested = join(dir, "empty", "nested");
+  mkdirSync(nested, { recursive: true });
+  assert.equal(cliVersion(nested), "unknown");
+  assert.equal(cliVersion(), version);
 });

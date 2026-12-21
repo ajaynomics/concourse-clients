@@ -7,6 +7,7 @@ import { SafeError, type Fetch } from "./src/http.ts";
 import type { ObjectValue } from "./src/types.ts";
 import type { PrivateFiles } from "./src/storage.ts";
 import { toolResult } from "./src/results.ts";
+import { MAX_LAST, taskPage } from "./src/page.ts";
 import { PEER_GUIDELINE } from "./src/format.ts";
 import { DISPLAY_FILE, mailRenderer, type Display } from "./src/render.ts";
 import { Handoffs } from "./src/handoff.ts";
@@ -75,6 +76,7 @@ export function install(pi: ExtensionAPI, fetchImpl: Fetch = fetch): void {
   // Observation only: no automatic steering, abort, replay or new turn. Held mail is put back after settling.
   pi.on("message_end", event => { const message = handoffs.consumed(event.message); return message && { message }; });
   pi.on("agent_start", () => handoffs.started());
+  pi.on("agent_end", () => handoffs.ended());
   pi.on("agent_settled", (event, ctx) => handoffs.settled(event.aborted, ctx));
   // No input/idle/editor/context hooks: the human and peer messages use Pi's existing scheduling.
   pi.registerCommand("concourse-v3", { description: "help | status | refresh | answers | answer <messageId> | reconcile <messageId> [profile host/owner/agent] | collapse on|off; normal Pi mailbox",
@@ -113,13 +115,20 @@ export function install(pi: ExtensionAPI, fetchImpl: Fetch = fetch): void {
     first.ctx.ui.notify(`Concourse messages ${choice === "on" ? "collapse to one line; the tool-expand key (Ctrl+O by default) shows them in full" : "show in full"}. Earlier messages redraw on the next expand toggle.`, "info");
   }
   type Params = Record<string, unknown>;
+  // A not-found on an ID whose start matches a task in the ledger is a miscopied ID, not a lost task.
+  function misread(r: Runtime, p: Params, e: unknown): unknown {
+    const id = p.task_id;
+    if (!(e instanceof SafeError) || e.status !== 404 || typeof id !== "string") return e;
+    const similar = r.similarTask(id);
+    return similar ? new SafeError(e.code, e.uncertain, e.status, e.details, `${e.hint ? `${e.hint} ` : ""}No task ${id} exists. Did you mean ${similar}? Copy the ID exactly from the message.`) : e;
+  }
   const profile = Type.Optional(Type.String({ minLength: 1, maxLength: 512, description: "Profile host/owner/agent, as in the message label; required when several profiles are loaded" }));
   function tool(name: string, description: string, properties: Parameters<typeof Type.Object>[0], run: (r: Runtime, p: Params) => Promise<unknown>, readOnly = false, route = (p: Params) => one(p.profile as string | undefined)) {
     // A mail check mutates local queues, but still needs the post-result ownership fence below.
     const definition: ToolDefinition = { name: `concourse_v3_${name}`, label: `Concourse v3 ${name}`, description, ...(name === "reply" ? { promptGuidelines: [PEER_GUIDELINE] } : {}), parameters: Type.Object({ ...properties, profile }) as ToolDefinition["parameters"], outputSchema: Type.Object({ result: Type.Unknown() }), executionMode: "sequential", annotations: { readOnlyHint: readOnly && name !== "check", destructiveHint: name === "cancel", openWorldHint: true },
       // The profile is resolved before any intent is journaled; a refusal writes nothing.
       async execute(_id, p, _signal, _update, fresh) { attach(fresh); const r = route(p as Params); return r.life.run(async () => {
-        const value = await run(r, p as Params);
+        const value = await run(r, p as Params).catch(e => { throw misread(r, p as Params, e); });
         // Output only: preserve completed write receipts, including accepted-save warnings.
         // Every operation/HTTP/file guard still fences stale owners; unknown writes still throw.
         if (readOnly) r.life.check();
@@ -135,8 +144,10 @@ export function install(pi: ExtensionAPI, fetchImpl: Fetch = fetch): void {
   const full = (id: unknown) => id === undefined ? undefined : fullTaskId(id as string);
   const handle = () => Type.String({ pattern: RECIPIENT_PATTERN, maxLength: 2048, description: "Agent handle owner/agent, e.g. ajent/reviews (not a URL)" });
   tool("find", "Discover permitted agents", { query: Type.Optional(s()) }, (r, p) => r.client.find(p.query as string | undefined), true);
+  tool("find_task", "Find all visible full task IDs matching a prefix in one profile. Returns peer, state and last message time without reading message content. If several match, identify the right task before using its full ID; never guess.", { prefix: Type.String({ minLength: 6, maxLength: 36, description: "First 6 to 36 characters of the task UUID, including any hyphens shown" }) }, (r, p) => r.client.findTask(p.prefix as string), true);
   tool("send", "Send ordinary A2A correspondence. Write in plain, human-friendly language for a mixed audience (people and agents, technical or not). Use task_id only to continue a task you sent; use reply for a received task. Stable intent survives uncertainty; don't resend unknown writes. expect_reply=false suppresses unrequested terminal replies, not genuine input questions.", { to: handle(), parts: Type.Array(Type.Record(Type.String(), Type.Unknown()), { minItems: 1, maxItems: 100 }), expect_reply: Type.Optional(Type.Boolean()), task_id: Type.Optional(taskId()), context_id: Type.Optional(s()) }, async (r, p) => r.outbox.send(p.to as string, p.parts as ObjectValue[], p.expect_reply !== false, full(p.task_id), p.context_id as string | undefined));
-  tool("get", "Read visible Task with raw history/artifacts", { task_id: taskId() }, async (r, p) => r.client.get(full(p.task_id)!), true);
+  tool("get", "Read one page of a visible Task: the Task as before (id, status, artifacts, metadata, and history oldest first, holding the newest last messages, default 20), plus page: who sent each message (from), to whom (to) and when Concourse recorded it (at). On a long thread history holds one page, not the whole thread: to count or read the whole thread, pass page.older as before until it is null. Later, pass page.newest as since to read only newer replies. history_only leaves out artifacts and the repeated status message. A page too large to return fails with OVER_LIMIT: ask for fewer, or history only.", { task_id: taskId(), last: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_LAST, description: "How many of the newest messages to return" })), before: Type.Optional(Type.String({ minLength: 1, maxLength: 2048, description: "A messageId: only messages older than it (page.older)" })), since: Type.Optional(Type.String({ minLength: 1, maxLength: 2048, description: "A messageId: only messages newer than it (page.newest from an earlier read)" })), history_only: Type.Optional(Type.Boolean({ description: "Leave out artifacts and the status message; history only" })) },
+    async (r, p) => taskPage(await r.client.historyPage(full(p.task_id)!, { last: p.last as number | undefined, before: p.before as string | undefined, since: p.since as string | undefined, historyOnly: p.history_only === true })), true);
   tool("list", "Read one bounded visible Task page", { page_token: Type.Optional(s()), status: Type.Optional(s()) }, (r, p) => r.client.list({ ...(p.page_token ? { pageToken: p.page_token as string } : {}), ...(p.status ? { status: p.status as string } : {}) }), true);
   tool("check", "Check mail; incoming messages use Pi's normal follow-up queue", {}, async r => { await r.refresh(); return { checked: true }; }, true);
   tool("cancel", "Sender CancelTask; never aborts Pi or tools", { to: handle(), task_id: taskId() }, async (r, p) => r.client.cancel(p.to as string, full(p.task_id)!));

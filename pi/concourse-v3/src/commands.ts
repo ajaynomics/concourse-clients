@@ -6,6 +6,7 @@ import { PrivateFiles, FileJournal } from "./storage.ts";
 import { Outbox } from "./outgoing.ts";
 import { Replies } from "./replies.ts";
 import { SafeError, type ErrorDetails, type Fetch } from "./http.ts";
+import { trySocketAction } from "./socket.ts";
 import { object, type ObjectValue, type Outcome } from "./types.ts";
 
 const options = {
@@ -36,6 +37,24 @@ export function parseCommand(argv: string[]): Command {
   if (values["task-id"]) fullTaskId(values["task-id"]);
   if (values.input && !isAbsolute(values.input)) throw new SafeError("ABSOLUTE_INPUT_FILE_REQUIRED");
   return { command: name, profile: values.profile, json, values };
+}
+export function validateActionValues(command: Action, raw: unknown): Record<string, string> {
+  if (!object(raw)) throw new SafeError("INVALID_CLI_OPTION");
+  const allowed = options[command] as readonly string[];
+  const values: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!allowed.includes(key) || key === "input") throw new SafeError("INVALID_CLI_OPTION");
+    if (typeof value !== "string" || !value || value.length > 2048 || /[\x00-\x1f\x7f]/.test(value)) throw new SafeError("MISSING_OR_INVALID_OPTION_VALUE");
+    values[key] = value;
+  }
+  for (const key of allowed) {
+    if (!["query", "page-token", "status", "input"].includes(key) && !values[key]) throw new SafeError("MISSING_COMMAND_OPTION");
+  }
+  if (values.status && !["SUBMITTED", "WORKING", "INPUT_REQUIRED", "COMPLETED", "CANCELED", "FAILED", "REJECTED", "AUTH_REQUIRED"].some(s => values.status === `TASK_STATE_${s}`)) throw new SafeError("INVALID_TASK_STATUS");
+  for (const key of ["recipient", "agent"]) if (values[key]) qualifiedRecipient(values[key]);
+  for (const key of ["task-id", "message-id"]) if (values[key] && [".", ".."].includes(values[key])) throw new SafeError("INVALID_IDENTIFIER");
+  if (values["task-id"]) fullTaskId(values["task-id"]);
+  return values;
 }
 function keys(value: unknown, allowed: string[]): asserts value is ObjectValue {
   if (!object(value) || Object.keys(value).some(k => !allowed.includes(k))) throw new SafeError("INVALID_PAYLOAD_FIELDS");
@@ -83,7 +102,11 @@ function payload(path: string, command: "send" | "reply"): ObjectValue {
   } finally { closeSync(fd); }
 }
 export class CommandError extends SafeError {
-  constructor(code: string, uncertain: boolean, readonly ids: Record<string, string>, details: ErrorDetails = {}, hint?: string) { super(code, uncertain, undefined, details, hint); }
+  readonly ids: Record<string, string>;
+  constructor(code: string, uncertain: boolean, ids: Record<string, string>, details: ErrorDetails = {}, hint?: string) {
+    super(code, uncertain, undefined, details, hint);
+    this.ids = ids;
+  }
 }
 // Human mode never renders peer content or terminal controls. JSON retains the full result.
 export function commandSummary(command: string, result: unknown): string {
@@ -111,16 +134,19 @@ export async function executeCommand(argv: string[], fetchImpl: Fetch = fetch): 
   const body = p.command === "send" || p.command === "reply" ? payload(v.input, p.command) : undefined;
   return runAction(p.command, p.profile, v, body, fetchImpl);
 }
-// Callers validate values and body first, as parseCommand and validatePayload do.
-export function runAction(command: Action, profile: string, v: Record<string, string>, body: ObjectValue | undefined, fetchImpl: Fetch = fetch): Promise<unknown> {
-  return withProfile(profile, fetchImpl, async ({ client, journal, guard }) => {
-    const ids: Record<string, string> = { ...(v.recipient ? { recipient: v.recipient } : {}), ...(v["task-id"] || body?.taskId ? { taskId: (v["task-id"] || body!.taskId) as string } : {}) };
-    let attempted = false;
-    const outbox = new Outbox(journal, {
-      send: (...args) => { attempted = true; ids.messageId = args[1]; return client.send(...args); },
-      get: id => client.get(id), network: data => client.network(data),
-    }, guard);
-    try {
+export async function executeSessionAction(
+  { client, journal, guard }: Pick<Session, "client" | "journal" | "guard">,
+  command: Action,
+  v: Record<string, string>,
+  body: ObjectValue | undefined,
+): Promise<unknown> {
+  const ids: Record<string, string> = { ...(v.recipient ? { recipient: v.recipient } : {}), ...(v["task-id"] || body?.taskId ? { taskId: (v["task-id"] || body!.taskId) as string } : {}) };
+  let attempted = false;
+  const outbox = new Outbox(journal, {
+    send: (...args) => { attempted = true; ids.messageId = args[1]; return client.send(...args); },
+    get: id => client.get(id), network: data => client.network(data),
+  }, guard);
+  try {
     switch (command) {
       case "identity": return await client.identity();
       case "find": return await client.find(v.query);
@@ -138,11 +164,29 @@ export function runAction(command: Action, profile: string, v: Record<string, st
         return { messageId: o.messageId, phase: o.phase, taskId: o.taskId, resultType: o.resultType, directResultUnavailable: o.directResultUnavailable };
       }
     }
-    } catch (e) {
-      if (!["send", "reply", "cancel"].includes(command)) throw e;
-      // These codes are only raised for definite refusals: the server answered and accepted nothing.
-      const refused = e instanceof SafeError && !e.uncertain && (!!e.status && e.status < 500 || ["SEND_REFUSED", "REPLY_REFUSED", "CANCEL_REFUSED", "TASK_ALREADY_FINISHED", "REPLY_REQUIRED"].includes(e.code));
-      throw e instanceof SafeError ? new CommandError(e.code, attempted && !refused, ids, e.details, e.hint) : new CommandError("LOCAL_WRITE_BOOKKEEPING_FAILED", attempted, ids);
+  } catch (e) {
+    if (!["send", "reply", "cancel"].includes(command)) throw e;
+    // These codes are only raised for definite refusals: the server answered and accepted nothing.
+    const refused = e instanceof SafeError && !e.uncertain && (!!e.status && e.status < 500 || ["SEND_REFUSED", "REPLY_REFUSED", "REPLY_UNCERTAIN_PENDING", "CANCEL_REFUSED", "TASK_ALREADY_FINISHED", "REPLY_REQUIRED"].includes(e.code));
+    throw e instanceof SafeError ? new CommandError(e.code, attempted && !refused, ids, e.details, e.hint) : new CommandError("LOCAL_WRITE_BOOKKEEPING_FAILED", attempted, ids);
+  }
+}
+// Callers validate values and body first, as parseCommand and validatePayload do.
+export async function runAction(command: Action, profile: string, v: Record<string, string>, body: ObjectValue | undefined, fetchImpl: Fetch = fetch): Promise<unknown> {
+  const viaSocket = await trySocketAction(profile, command, v, body);
+  if (viaSocket.handled) {
+    if ("ok" in viaSocket && viaSocket.ok) return viaSocket.result;
+    if ("disconnected" in viaSocket) {
+      const write = ["send", "reply", "cancel"].includes(command);
+      if (write) {
+        const ids: Record<string, string> = { ...(v.recipient ? { recipient: v.recipient } : {}), ...(v["task-id"] || body?.taskId ? { taskId: (v["task-id"] || body!.taskId) as string } : {}) };
+        throw new CommandError("SERVE_DISCONNECTED", true, ids, {}, "Serve disconnected mid-write; outcome unknown, do not resend.");
+      }
+      throw new SafeError("SERVE_DISCONNECTED", false, undefined, {}, "Serve disconnected before answering.");
     }
-  });
+    const err = viaSocket.error;
+    if (err.ids && Object.keys(err.ids).length) throw new CommandError(err.code, err.uncertain, err.ids, err.details ?? {}, err.hint);
+    throw new SafeError(err.code, err.uncertain, err.status, err.details ?? {}, err.hint);
+  }
+  return withProfile(profile, fetchImpl, session => executeSessionAction(session, command, v, body));
 }

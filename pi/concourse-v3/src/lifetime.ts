@@ -2,10 +2,13 @@ import { SafeError } from "./http.ts";
 
 // Generation-local operations retain ownership until all in-flight writers have drained.
 export class Lifetime {
+  private matches: () => boolean;
   readonly controller = new AbortController();
   private valid = true;
   private jobs = new Set<Promise<unknown>>();
-  constructor(private matches: () => boolean) {}
+  constructor(matches: () => boolean) {
+    this.matches = matches;
+  }
   alive = (): boolean => this.valid && this.matches();
   check = (): void => { if (!this.alive()) throw new SafeError("SESSION_REPLACED"); };
   run<T>(fn: () => Promise<T>): Promise<T> {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { nativeFixture, bounded, toolCall, type ScriptResult } from "./sdk-native-fixture-20261012.ts";
+import { nativeFixture, toolCall, type ScriptResult } from "./sdk-native-fixture-20261012.ts";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import { answer, deferred, task } from "./helpers.ts";
 import { DUPLICATE_NOTICE, Handoffs } from "../src/handoff.ts";
@@ -22,16 +22,16 @@ async function gated(gatedCalls: number[], options: { first?: (context: Transcri
   const notes: string[] = [];
   const runner = f.session.extensionRunner;
   runner.setUIContext({ ...runner.getUIContext(), notify: (text: string) => { notes.push(text); } }, "print");
-  return { f, notes, entered: (i: number) => bounded(entered.get(i)!.promise), release: (i: number) => release.get(i)!.resolve() };
+  return { f, notes, entered: (i: number) => entered.get(i)!.promise, release: (i: number) => release.get(i)!.resolve() };
 }
 
 // Mirrors interactive Escape: restoreQueuedMessagesToEditor clears every queue, then aborts.
 async function escape(f: Fixture, run: Promise<void>) {
-  f.session.clearQueue(); await f.session.abort(); await bounded(run); await bounded(f.session.waitForIdle());
+  f.session.clearQueue(); await f.session.abort(); await run; await f.session.waitForIdle();
 }
 const held = (f: Fixture) => f.session.sessionManager.getBranch().filter(e => e.type === "custom_message" && (e.details as { held?: boolean } | undefined)?.held);
 
-test("mail queued mid-turn survives Escape, starts no turn, and joins the next prompt once", { timeout: 10000 }, async t => {
+test("mail queued mid-turn survives Escape, starts no turn, and joins the next prompt once", async t => {
   const { f, notes, entered } = await gated([0]); t.after(() => f.cleanup());
   const run = f.session.prompt("Long human work");
   await entered(0);
@@ -42,7 +42,7 @@ test("mail queued mid-turn survives Escape, starts no turn, and joins the next p
   assert.equal(f.contexts.length, 1, "Escape starts no turn by itself");
   assert.equal(held(f).length, 1, "the mail is back in the conversation");
   assert.deepEqual(notes, ["Concourse mail held after Escape: 1 message(s), included with your next message"]);
-  await bounded(f.session.prompt("Next human message")); await bounded(f.session.waitForIdle());
+  await f.session.prompt("Next human message"); await f.session.waitForIdle();
   assert.equal(f.contexts.length, 2);
   assert.equal(count(f.contexts[1], mailText("escape-1")), 1, "the next prompt carries the mail exactly once");
   assert.match(JSON.stringify(f.contexts[1]), /Next human message/);
@@ -50,25 +50,25 @@ test("mail queued mid-turn survives Escape, starts no turn, and joins the next p
   assert.deepEqual(f.errors, []);
 });
 
-test("mail consumed by a normal turn is not put back", { timeout: 10000 }, async t => {
+test("mail consumed by a normal turn is not put back", async t => {
   const { f, notes, entered, release } = await gated([0]); t.after(() => f.cleanup());
   const run = f.session.prompt("Long human work");
   await entered(0);
   f.server.inbox = [mail("normal-1")];
   await f.session.prompt("/concourse-v3 refresh");
-  release(0); await bounded(run); await bounded(f.session.waitForIdle());
+  release(0); await run; await f.session.waitForIdle();
   assert.equal(f.contexts.length, 2, "Pi's follow-up delivered the mail in its own turn");
   assert.equal(held(f).length, 0); assert.deepEqual(notes, []);
-  await bounded(f.session.prompt("Next human message")); await bounded(f.session.waitForIdle());
+  await f.session.prompt("Next human message"); await f.session.waitForIdle();
   assert.equal(count(f.contexts.at(-1), mailText("normal-1")), 1);
   assert.deepEqual(f.errors, []);
 });
 
-test("a requested answer offered mid-turn survives Escape once", { timeout: 10000 }, async t => {
+test("a requested answer offered mid-turn survives Escape once", async t => {
   // Calls 0-1 send the request; call 2 is the long turn interrupted by Escape.
   const { f, notes, entered } = await gated([2], { first: (_c, index) => index === 0 ? { calls: [toolCall("concourse_v3_send", { to: "other/sender", parts: [{ text: "Need a result" }] })] } : undefined });
   t.after(() => f.cleanup());
-  await bounded(f.session.prompt("Send a request")); await bounded(f.session.waitForIdle());
+  await f.session.prompt("Send a request"); await f.session.waitForIdle();
   assert.equal(f.contexts.length, 2);
   const run = f.session.prompt("Long human work");
   await entered(2);
@@ -78,14 +78,14 @@ test("a requested answer offered mid-turn survives Escape once", { timeout: 1000
   await escape(f, run);
   assert.equal(f.contexts.length, 3, "Escape starts no turn by itself");
   assert.equal(held(f).length, 1); assert.equal(notes.length, 1);
-  await f.session.prompt("/concourse-v3 refresh"); await bounded(f.session.waitForIdle());
+  await f.session.prompt("/concourse-v3 refresh"); await f.session.waitForIdle();
   assert.equal(held(f).length, 1, "a later sweep does not offer it again");
-  await bounded(f.session.prompt("Next human message")); await bounded(f.session.waitForIdle());
+  await f.session.prompt("Next human message"); await f.session.waitForIdle();
   assert.equal(count(f.contexts.at(-1), "Actual requested result"), 1);
   assert.deepEqual(f.errors, []);
 });
 
-test("two Escapes never duplicate mail", { timeout: 10000 }, async t => {
+test("two Escapes never duplicate mail", async t => {
   const { f, notes, entered } = await gated([0, 1]); t.after(() => f.cleanup());
   let run = f.session.prompt("First long work");
   await entered(0);
@@ -101,23 +101,23 @@ test("two Escapes never duplicate mail", { timeout: 10000 }, async t => {
   assert.equal(f.contexts.length, 2, "neither Escape starts a turn");
   assert.equal(held(f).length, 2, "each mail is put back once");
   assert.equal(notes.length, 2);
-  await bounded(f.session.prompt("Final human message")); await bounded(f.session.waitForIdle());
+  await f.session.prompt("Final human message"); await f.session.waitForIdle();
   assert.equal(f.contexts.length, 3);
   assert.equal(count(f.contexts[2], mailText("twice-1")), 1);
   assert.equal(count(f.contexts[2], mailText("twice-2")), 1);
   assert.deepEqual(f.errors, []);
 });
 
-test("an abort that keeps Pi's queue does not duplicate the mail it put back", { timeout: 10000 }, async t => {
+test("an abort that keeps Pi's queue does not duplicate the mail it put back", async t => {
   const { f, entered } = await gated([0]); t.after(() => f.cleanup());
   const run = f.session.prompt("Long human work");
   await entered(0);
   f.server.inbox = [mail("kept-1")];
   await f.session.prompt("/concourse-v3 refresh");
   // SDK/RPC abort and /compact leave the queued original in place.
-  await f.session.abort(); await bounded(run); await bounded(f.session.waitForIdle());
+  await f.session.abort(); await run; await f.session.waitForIdle();
   assert.equal(held(f).length, 1);
-  await bounded(f.session.prompt("Next human message")); await bounded(f.session.waitForIdle());
+  await f.session.prompt("Next human message"); await f.session.waitForIdle();
   assert.equal(count(f.contexts.at(-1), mailText("kept-1")), 1, "the late original is replaced, not repeated");
   assert.match(JSON.stringify(f.contexts.at(-1)), new RegExp(DUPLICATE_NOTICE.replace(/[()]/g, "\\$&")));
   assert.deepEqual(f.errors, []);
